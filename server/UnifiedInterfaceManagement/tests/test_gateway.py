@@ -81,6 +81,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             return httpx2.Response(200 if allowed else 401, json={"valid": allowed})
         if path.startswith("/v1/auth/access"):
             authorization = request.headers.get("authorization")
+            if authorization == auth("demo")["Authorization"]:
+                return httpx2.Response(204, headers={"X-Campus-Account-Type": "demo"})
             if authorization == auth("pending")["Authorization"]:
                 return httpx2.Response(403, json={"error": {"code": "campus_profile_required", "message": "请登记校园资料"}})
             if path == "/v1/auth/access/schedule":
@@ -235,6 +237,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.post(path + "/tips", json={"content": "太短"}, headers=auth(USER))).status_code, 422)
         sent = await client.post(path + "/tips", json={"content": "补充一条校园传闻"}, headers=auth(USER))
         self.assertEqual((sent.status_code, sent.json()), (201, {"ok": True, "tid": 12}))
+
+        self.assertEqual((await client.get(path, headers=auth("demo"))).status_code, 200)
+        reads = sum(item.url.port == 8100 for item in self.seen)
+        demo = await client.post(path + "/tips", json={"content": "补充一条校园传闻"}, headers=auth("demo"))
+        self.assertEqual((demo.status_code, demo.json()["error"]["code"]), (403, "demo_read_only"))
+        self.assertEqual(sum(item.url.port == 8100 for item in self.seen), reads)
 
     async def test_postgres_sessions_and_rag_documents_use_distinct_routes(self):
         ordinary = (await self.http.get("/v1/interfaces")).json()["interfaces"]

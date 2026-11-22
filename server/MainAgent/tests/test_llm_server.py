@@ -4,30 +4,36 @@ import os
 import unittest
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import patch
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from main_agent import LLMServerSettings, Message, ToolCall, ToolResult
 from main_agent.campus_cluster import (
     AgentId, AgentReply, ClusterConfig, ClusterRequest, LLMRouter, Skill, SkillInput, SkillRegistry, Status, build_campus_cluster,
 )
-from main_agent.campus_cluster.action_plan import CAMPUS_ACTION_CONFIRMATION
+from main_agent.campus_cluster.action_plan import CAMPUS_ACTION_CONFIRMATION, CampusActionPlan
 from main_agent.campus_cluster.capabilities import default_skill_registries, describe_capabilities, scope_actions
 from main_agent.campus_cluster.continuity import SUPPORT_RESPONSE, resolved_query_message
 from main_agent.campus_cluster.routing import priority_campus_role, reports_campus_threat
 from main_agent.campus_cluster.subskills.campus_digest import CAMPUS_DIGEST
 from main_agent.campus_cluster.subskills.campus_street_view import CAMPUS_STREET_VIEW
-from main_agent.campus_cluster.subskills.minta_campus import CAMPUS_ACTION
+from main_agent.campus_cluster.subskills.campus_timetable import stated_timetable_window
+from main_agent.campus_cluster.subskills.minta_campus import CAMPUS_ACTION, name_key
 from main_agent.campus_cluster.subskills.rumor_assessment import CAMPUS_RUMOR
 from main_agent.campus_cluster.subskills.search_rag import SEARCH_RAG
 from main_agent.campus_cluster.subskills.wechat_articles import WECHAT_ARTICLES
+from main_agent.cloud.classroom_dialog import classroom_draft, classroom_route_turn
+from main_agent.cloud.minta_chat import match_items
 from main_agent.cloud.persona import MAIN_AGENT_PERSONA
 from main_agent.cloud.runner import (
     ASSISTANT_INTRODUCTION, CAMPUS_CONTEXT_REQUIRED, CAMPUS_THREAT_FALLBACK, CAMPUS_THREAT_RESPONSE,
     GENERAL_ANSWER_INSTRUCTIONS, MAIN_ANSWER_INSTRUCTIONS,
     CampusRunner, ExecutionContext,
 )
-from main_agent.reliability.prompts import REPAIR_INSTRUCTIONS, REVIEW_INSTRUCTIONS
+from main_agent.reliability.prompts import ACTION_INTENT_REVIEW, REPAIR_INSTRUCTIONS, REVIEW_INSTRUCTIONS
+from main_agent.reliability.retrieval import RETRIEVAL_INSTRUCTIONS
 
 
 class LLMServerSettingsTests(unittest.TestCase):
@@ -60,6 +66,60 @@ class LLMServerSettingsTests(unittest.TestCase):
 
 
 class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
+    def test_classroom_identifier_keeps_the_users_original_span(self):
+        query = "自习室a101"
+        plan = CampusActionPlan(action="classroom.start", target="A101")
+        turn = classroom_route_turn(query, plan)
+        self.assertEqual(turn.plan.target, "a101")
+        start, end = turn.source["spans"]["room"]
+        self.assertEqual(query[start:end], "a101")
+        self.assertIsNone(classroom_route_turn(query, plan.model_copy(update={"target": "A102"})))
+
+    async def test_explicit_book_loan_after_an_unfinished_classroom_booking(self):
+        history = (
+            {"role": "user", "content": "自习室a101", "campus_action_turn": True, "classroom_pending": True,
+             "classroom_source": {"decision": "start", "spans": {"room": [3, 7]}, "times": {}}},
+            {"role": "assistant", "content": "还需要预约日期和时段。", "reply_status": "needs_input"},
+        )
+        self.assertEqual(classroom_draft(history).fields["room"], "a101")
+        context = ExecutionContext(uuid4(), uuid4(), uuid4(), uuid4(), "帮我借一本《围城》。借两周", (), history)
+        runner = CampusRunner(lambda _: object(), answerer=SimpleNamespace(llm=object()), campus_chat=object())
+        with patch.object(runner, "_run_action", new_callable=AsyncMock) as execute:
+            await runner.run(context)
+            execute.assert_awaited_once()
+            plan = execute.await_args.args[2]
+            self.assertEqual((plan.action, plan.arguments), ("library.start", {"duration_days": "14"}))
+            item = {"id": "book-1", "title": "围城"}
+            self.assertEqual(match_items([item], name_key(plan.target)), [item])
+            self.assertTrue(execute.await_args.kwargs["confirm_first"])
+
+    def test_timetable_retains_explicit_daypart_and_week(self):
+        today = date(2026, 11, 22)
+        teaching = {"service": "schedule", "date": "2026-11-23"}
+        morning = stated_timetable_window(teaching, "明天上午我有哪几节要任教的课？", today)
+        self.assertEqual((morning["start_time"], morning["end_time"]), ("06:00", "12:00"))
+        deadline = stated_timetable_window({"service": "my_loans"}, "今天下午之前哪些书到期？", today)
+        self.assertEqual((deadline["start_time"], deadline["end_time"]), ("00:00", "12:00"))
+        loans = stated_timetable_window({"service": "my_loans"}, "下周有哪些书到期？", today)
+        self.assertEqual((loans["date"], loans["end_date"]), ("2026-11-23", "2026-11-29"))
+        rolling = {"service": "my_activities", "date": "2026-11-22", "end_date": "2026-11-28"}
+        week = stated_timetable_window(rolling, "本周我报名了哪些活动？", date(2026, 11, 22))
+        self.assertEqual((week["date"], week["end_date"]), ("2026-11-16", "2026-11-22"))
+        weekend = stated_timetable_window(rolling, "本周末有哪些活动", date(2026, 11, 22))
+        self.assertEqual((weekend["date"], weekend["end_date"]), ("2026-11-21", "2026-11-22"))
+        self.assertEqual(stated_timetable_window(rolling, "本周末只看周日", today), rolling)
+        for narrower in ("未来七天我报名了哪些活动", "本周从今天起到周日", "本周剩下两天", "本周前三天"):
+            self.assertEqual(stated_timetable_window(rolling, narrower, today), rolling)
+        precise = {"service": "schedule", "date": "2026-11-24", "start_time": "09:00", "end_time": "10:00"}
+        self.assertEqual(stated_timetable_window(precise, "下周二上午九点到十点", today), precise)
+        activity = {"service": "activity", "target": "下午茶交流会"}
+        self.assertEqual(stated_timetable_window(activity, "下午茶交流会在哪里？", today), activity)
+        available = {"service": "classroom", "available_only": True, "start_time": "09:00", "end_time": "10:00"}
+        self.assertEqual(stated_timetable_window(available, "哪间教室九点至十点确实空闲？", today)["min_minutes"], 60)
+        self.assertEqual(stated_timetable_window(available, "九点到十点之间有哪些零散的空档？", today), available)
+        partial = {**available, "min_minutes": 20}
+        self.assertEqual(stated_timetable_window(partial, "九点至十点之间至少二十分钟", today), partial)
+
     async def test_compound_turn_scopes_two_rumors_and_keeps_independent_answers(self):
         self.enterContext(patch.dict(os.environ, {"CLOUD_RUMOR_OFFICIAL_DOMAINS": "campus.example.test"}))
         gate = "核实明天南门是否封闭"
@@ -157,7 +217,7 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
                     parts = [{"query": general, "route": {"general": True}}]
                     parts += writes if "借阅" in query else writes[:1]
                     return Message("assistant", json.dumps({"parts": parts}, ensure_ascii=False))
-                if instructions.startswith(REVIEW_INSTRUCTIONS):
+                if instructions in (REVIEW_INSTRUCTIONS, ACTION_INTENT_REVIEW):
                     return Message("assistant", json.dumps({
                         "rule_checks": [{"rule_id": rule["id"], "status": "pass", "reason": "符合"}
                                         for rule in json.loads(messages[-1].content)["rules"]],
@@ -453,6 +513,49 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(used, ["search", "read"])
         self.assertEqual(output.steps[0]["agent_id"], role.value)
         self.assertEqual(output.content, text + "\n" + url)
+
+    async def test_article_followup_rechecks_publication_date_when_only_history_supports_the_draft(self):
+        date_text = "2026-11-13"
+        answer = f"《校园读书周》的发布日期是 {date_text}。"
+        lookups = []
+        test = self
+
+        async def article(_context, args):
+            lookups.append((args.action, args.title))
+            return ToolResult(json.dumps({"items": [{"title": "校园读书周", "published_on": date_text}]},
+                                         ensure_ascii=False), "success")
+
+        class Model:
+            async def complete(self, messages, tools):
+                instruction = messages[0].content
+                if instruction.startswith("你负责校园智能体路由"):
+                    return Message("assistant", '{"wechat_lookup":true}')
+                if instruction.startswith(RETRIEVAL_INSTRUCTIONS):
+                    test.assertEqual({tool.name for tool in tools}, {WECHAT_ARTICLES.name})
+                    if messages[-1].role == "tool":
+                        return Message("assistant", "已核对文章记录。")
+                    return Message("assistant", tool_calls=[ToolCall(
+                        "find-article", WECHAT_ARTICLES.name, {"action": "search", "title": "校园读书周"},
+                    )])
+                if instruction.startswith(REVIEW_INSTRUCTIONS):
+                    data = json.loads(messages[-1].content)
+                    receipt = next((item for item in data["evidence"] if item["source"] == WECHAT_ARTICLES.name), None)
+                    return Message("assistant", json.dumps({
+                        "rule_checks": [{"rule_id": r["id"], "status": "pass", "reason": "符合"} for r in data["rules"]],
+                        "claims": [{"text": answer, "kind": "fact", "status": "supported" if receipt else "unsupported",
+                                    "citations": [{"evidence_id": receipt["id"], "quote": date_text}] if receipt else []}],
+                        "issues": [],
+                    }))
+                return Message("assistant", answer)
+
+        role = AgentId.INFORMATION_SEARCH
+        skill = replace(WECHAT_ARTICLES, handler=article)
+        runner = CampusRunner.with_model(Model(), skills_factory=lambda _: SkillRegistry({role: (skill,)}))
+        history = ({"role": "user", "content": "看看公众号的校园读书周这篇文章。"},
+                   {"role": "assistant", "content": "找到《校园读书周》了。"})
+        output = await runner.run(ExecutionContext(uuid4(), uuid4(), uuid4(), uuid4(), "刚才那篇公众号文章几号发的？", (), history))
+        self.assertEqual(lookups, [("search", "校园读书周")])
+        self.assertEqual((output.content, output.result_status), (answer, "completed"))
 
     async def test_rumor_followup_uses_current_conversations_claim_and_skill(self):
         query = "北京校区本科生"
@@ -765,7 +868,8 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("严格、保守", calls[0][0][0].content)
         self.assertIn("包含通用问题或需要查询后再办理", calls[0][0][0].content)
         self.assertEqual(calls[1][0][1], Message("system", MAIN_AGENT_PERSONA))
-        self.assertEqual([message.content for message in calls[1][0][2:]], ["请帮我做一道计算题。", query])
+        self.assertEqual([message.content for message in calls[1][0] if message.role != "system"],
+                         ["请帮我做一道计算题。", query])
 
     async def test_navigation_keeps_the_location_result_after_the_tool_limit(self):
         from navigation_fixture import navigation_fixture
@@ -953,7 +1057,8 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([tools for _, tools in calls], [[], []])
         for messages, _ in calls:
             self.assertEqual(messages[1], Message("system", MAIN_AGENT_PERSONA))
-            self.assertIn(ASSISTANT_INTRODUCTION, messages[2].content)
+            self.assertTrue(any(ASSISTANT_INTRODUCTION in message.content
+                                for message in messages if message.role == "system"))
 
     async def test_main_agent_searches_rag_and_keeps_search_reports_out_of_the_reply(self):
         calls = []
@@ -998,6 +1103,8 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
                 return Message("assistant", tool_calls=[ToolCall("rag", "search_rag", {"query": "志愿者服务中心值班电话"})])
 
             async def complete_json(self, messages):
+                if messages[0].content.startswith("你负责校园智能体路由的范围判断"):
+                    return await self.complete(messages, [])
                 payload = json.loads(messages[-1].content)
                 checks = [{"rule_id": rule["id"], "status": "pass", "reason": "符合"} for rule in payload["rules"]]
                 if payload["messages"][0]["content"] != MAIN_ANSWER_INSTRUCTIONS:

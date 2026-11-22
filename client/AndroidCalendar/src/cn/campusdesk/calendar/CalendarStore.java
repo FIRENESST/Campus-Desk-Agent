@@ -25,7 +25,8 @@ final class CalendarStore {
     private static final Uri CALENDARS = syncUri(Calendars.CONTENT_URI);
     private static final Uri EVENTS = syncUri(Events.CONTENT_URI);
     private static final String[] EVENT_FIELDS = {
-        Events._ID, Events._SYNC_ID, Events.TITLE, Events.DTSTART, Events.DTEND, Events.EVENT_LOCATION, Events.DESCRIPTION
+        Events._ID, Events._SYNC_ID, Events.TITLE, Events.DTSTART, Events.DTEND, Events.EVENT_LOCATION, Events.DESCRIPTION,
+        Events.AVAILABILITY
     };
 
     private final ContentResolver provider;
@@ -108,7 +109,12 @@ final class CalendarStore {
 
     private static boolean matches(Cursor row, CalendarFeed.Event event) {
         return Objects.equals(row.getString(2), event.title) && row.getLong(3) == event.start && row.getLong(4) == event.end
-            && Objects.equals(row.getString(5), event.location) && Objects.equals(row.getString(6), event.category);
+            && Objects.equals(row.getString(5), event.location) && Objects.equals(row.getString(6), event.category)
+            && row.getInt(7) == availability(event);
+    }
+
+    private static int availability(CalendarFeed.Event event) {
+        return event.transparent ? Events.AVAILABILITY_FREE : Events.AVAILABILITY_BUSY;
     }
 
     private static ContentValues values(CalendarFeed.Event event) {
@@ -121,7 +127,7 @@ final class CalendarStore {
         values.put(Events.EVENT_LOCATION, event.location);
         values.put(Events.DESCRIPTION, event.category);
         values.put(Events.ACCESS_LEVEL, Events.ACCESS_PRIVATE);
-        values.put(Events.AVAILABILITY, Events.AVAILABILITY_BUSY);
+        values.put(Events.AVAILABILITY, availability(event));
         return values;
     }
 

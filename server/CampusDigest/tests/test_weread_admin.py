@@ -15,13 +15,15 @@ class WeReadAdminTests(unittest.TestCase):
                             None, None, lambda: scan, start_login)
 
         with patch.object(admin, "_session", return_value="online"):
-            self.assertEqual(admin.status(), {"session": "online", "phase": "idle"})
-            pending = {"session": "online", "phase": "waiting_scan", "qr_png_base64": encoded}
+            common = {"session": "online", "collection_interval_seconds": 60,
+                      "collection_accounts_per_round": 2, "collection_request_gap_seconds": 5}
+            self.assertEqual(admin.status(), {**common, "phase": "idle"})
+            pending = {**common, "phase": "waiting_scan", "qr_png_base64": encoded}
             self.assertEqual(admin.start(), pending)
             self.assertEqual(admin.start(), pending)
-            self.assertEqual(admin.status(), {"session": "online", "phase": "waiting_scan"})
+            self.assertEqual(admin.status(), {**common, "phase": "waiting_scan"})
             start_login.assert_called_once_with("campus")
 
             scan["state"] = "scanned"
-            self.assertEqual(admin.start(), {"session": "online", "phase": "scanned"})
+            self.assertEqual(admin.start(), {**common, "phase": "scanned"})
             start_login.assert_called_once_with("campus")

@@ -115,8 +115,9 @@ class PollingTests(unittest.TestCase):
                 stopping.set()
             return Page(())
 
-        def ready_at():
-            ticks[0] += 1
+        def ready_at(source=None):
+            if source is None:
+                ticks[0] += 1
             return 0 if ticks[0] >= next_request[0] else float("inf")
 
         sources = [Source(name, lambda cursor, name=name: fetch(name, cursor)) for name in "abc"]
@@ -200,13 +201,16 @@ class PollingTests(unittest.TestCase):
             request_time[0] = 160
             restarted = WeReadPoll(self.index, official, pool, shelf, cache)
             restarted.discover()
-            with self.assertRaises(PollUnavailable):
-                restarted.sources[0].fetch(18)
+            self.assertEqual(restarted.sources, ())
+            self.assertEqual(restarted.ready_at(), 2850)
+            self.assertEqual(restarted.limits.status()["state"], "limited")
             request_time[0] = 2850
+            restarted.discover()
             self.assertEqual(restarted.sources[0].fetch(18), Page(()))
             self.assertEqual(requests[-1], (target["bookId"], 18))
-            self.assertEqual(restarted.ready_at(), 3150)
-            request_time[0] = 3149
+            self.assertEqual(restarted.ready_at(), 2855)
+            self.assertEqual(restarted.ready_at(restarted.sources[0].key), 2910)
+            request_time[0] = 2909
             with self.assertRaises(PollUnavailable):
                 restarted.sources[0].fetch(None)
             self.assertEqual(len(requests), 2)

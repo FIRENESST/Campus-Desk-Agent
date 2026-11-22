@@ -27,7 +27,7 @@ if test_cloud.ENABLED:
     from main_agent.cloud.auth import set_user_role
     from main_agent.cloud.minta_chat import CampusChat
     from main_agent.cloud.minta_operations import GatewayRejected, GatewayUncertain, OPERATIONS
-    from main_agent.cloud.runner import CampusRunner
+    from main_agent.cloud.runner import CampusRunner, RunOutput
     from main_agent.cloud.security import digest
     from main_agent.cloud.worker import WorkerPool
     from main_agent.core import Message
@@ -39,6 +39,7 @@ class CampusFixture:
         self.records = {service: {} for service in OPERATIONS}
         self.books = [{"id": "book-one", "title": "馆藏", "author": "作者", "total_copies": 2,
                        "category": "文学与小说", "category_id": "literature"}]
+        self.activities = []
         self.lose_reply = False
         self.writes = []
         self.tool_names = {service: {spec.create, spec.close} for service, spec in OPERATIONS.items()}
@@ -84,6 +85,8 @@ class CampusFixture:
                 "capacity": 1, "remaining": 1}
 
     async def tool(self, service, name, args):
+        if service == "club" and name == "club_list_activities":
+            return {"activities": self.activities}
         self.writes.append((service, name, args))
         spec, records = OPERATIONS[service], self.records[service]
         if name == spec.create:
@@ -99,6 +102,9 @@ class CampusFixture:
                 receipt.update(self.slot(*args["slot_id"].split("_")), venue_name="力量训练区")
             elif service == "classroom":
                 receipt.update(startsAt=args["starts_at"], endsAt=args["ends_at"], roomName="明理楼 " + args["room_id"][5:].upper())
+            elif service == "club":
+                if activity := next((item for item in self.activities if item["id"] == args["activity_id"]), None):
+                    receipt["activity_name"] = activity["name"]
             records[receipt[spec.id_field]] = receipt
             wrapped = spec.receipt
         else:
@@ -134,6 +140,64 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
     def extra_app_arguments(self):
         self.gateway = CampusFixture()
         return {"minta_gateway": self.gateway}
+
+    async def test_named_courts_follow_specialist_prose_as_a_read_and_booking_draft_as_a_choice(self):
+        headers, _ = await self.account()
+        _, conversation = await self.conversation(headers)
+        day = (datetime.now(UTC) + timedelta(hours=8, days=1)).date().isoformat()
+        async def say(query):
+            return await self.submit(headers, conversation, query=query)
+
+        previous = "力量训练区 1、2 号训练区均有时段，想看哪块场地？"
+        rows = [{**self.gateway.slot(day, court, "0900"), "kind": "gym", "resource_id": "strength",
+                 "name": "力量训练区", "location": f"{court} 号训练区", "status": "available"} for court in ("1", "2")]
+        evidence = {"kind": "tool", "source": "campus_timetable", "status": "success",
+                    "arguments_json": json.dumps({"service": "gym", "date": day, "start_time": "09:00", "end_time": "11:00",
+                                                  "min_remaining": 1, "available_only": True}),
+                    "content": json.dumps({"service": "gym", "verified": True, "rows": rows})}
+        await say("体育场馆有哪些可选时段？")
+        await self.store.finish(await self.store.claim(), RunOutput(previous, "completed", steps=({
+            "step_id": "campus_services", "agent_id": "campus_services", "status": "completed", "result": {"content": previous},
+        },), artifacts=({"kind": "evidence", "payload": {"items": [evidence]}},)))
+
+        async def no_planning(*_):
+            raise AssertionError("已明确选择上一轮的场地")
+
+        runner = CampusRunner.with_model(SimpleNamespace(complete=no_planning),
+                                         campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
+        worker = WorkerPool(self.store, runner, self.config)
+        original = self.gateway.request
+
+        async def request(method, path):
+            if path == "/gym/api/venues":
+                return {"venues": [{"id": "strength", "name": "力量训练区", "capacity": 2, "remaining": 2, "court_count": 2}]}
+            return await original(method, path)
+
+        async def ask(text):
+            response = await say(text)
+            await worker.process(await self.store.claim())
+            return (await self.client.get(f"/v1/runs/{response.json()['id']}", headers=headers)).json()
+
+        with patch.object(self.gateway, "request", request):
+            reply = await ask("力量训练区 1、2 号训练区")
+            self.assertEqual(reply["result_status"], "completed", reply)
+            content = reply["messages"][-1]["content"]
+            for label in (day, "1 号训练区", "2 号训练区", "09:00", "10:00"):
+                self.assertIn(label, content)
+            await say("我想预约力量训练区")
+            step = await self.store.claim()
+            previous_turn = (await self.store.execution_context(step))["history"][-1]
+            query = previous_turn["displayed_timetables"][0]["query"]
+            self.assertEqual((query["start_time"], query["end_time"], query["available_only"], query["min_remaining"]),
+                             ("09:00", "11:00", True, 1))
+            draft = {"action": "gym.start", "target": "力量训练区", "arguments": {"date": day, "start_time": "10:00"}}
+            await self.store.finish(step, runner._action_output("想选几号场地？", "needs_input", {
+                "content": "想选几号场地？", "campus_action_draft": draft,
+            }))
+            ambiguous = await ask("力量训练区 1、2 号训练区")
+            self.assertIn("想选几号", ambiguous["messages"][-1]["content"])
+            self.assertEqual(ambiguous["steps"][0]["result"]["campus_action_draft"]["arguments"], draft["arguments"])
+            self.assertEqual(self.gateway.writes, [])
 
     async def test_classroom_timeline_clips_the_day_and_shares_only_busy_minutes(self):
         path = "/v1/minta/catalog/classroom"
@@ -212,6 +276,11 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             (f"{day}T15:30:00+08:00", f"{day}T17:00:00+08:00", "available"),
         ])
         self.assertEqual((await self.client.get(path, params={**query, "date": "2026-02-30"}, headers=headers)).status_code, 422)
+        full = await self.client.get(path, params={**query, "min_minutes": 240}, headers=headers)
+        self.assertEqual(full.json()["rows"], [])
+        occupied = await self.client.get(path, params={**query, "available_only": False, "occupied_only": True},
+                                         headers=headers)
+        self.assertEqual([row["status"] for row in occupied.json()["rows"]], ["occupied"])
 
         async def complete(messages, tools):
             self.assertFalse(tools)
@@ -253,6 +322,139 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         self.assertFalse(unknown.json()["verified"])
         self.assertFalse(unknown.json()["rows"])
 
+    async def test_gym_timetable_filters_the_named_court_before_paginating(self):
+        path = "/v1/minta/timetable"
+        headers, _ = await self.account()
+        day = (datetime.now(UTC) + timedelta(hours=8, days=1)).date().isoformat()
+        original = self.gateway.request
+
+        async def venue_slots(method, target):
+            if target == "/gym/api/venues":
+                return {"venues": [{"id": "basketball", "name": "室内篮球场", "court_count": 2,
+                                    "capacity": 2, "remaining": 1}],
+                        "booking_window": {"first_date": day, "last_date": day}}
+            if urlsplit(target).path == "/gym/api/slots":
+                return {"slots": [self.gateway.slot(day, "1", "0900"),
+                                  {**self.gateway.slot(day, "2", "0900"), "remaining": 0}]}
+            return await original(method, target)
+
+        query = {"service": "gym", "date": day, "target": "篮球场", "court_id": "2"}
+        with patch.object(self.gateway, "request", venue_slots):
+            occupied = await self.client.get(path, params={**query, "occupied_only": True}, headers=headers)
+            available = await self.client.get(path, params={**query, "available_only": True}, headers=headers)
+            too_few = await self.client.get(path, params={**query, "court_id": "1", "min_remaining": 3}, headers=headers)
+        self.assertEqual(occupied.status_code, 200, occupied.text)
+        self.assertEqual([(row["court_id"], row["status"]) for row in occupied.json()["rows"]], [("2", "occupied")])
+        self.assertEqual(available.json()["total"], 0)
+        self.assertEqual(too_few.json()["total"], 0)
+        for invalid in ({"available_only": True, "occupied_only": True}, {"service": "schedule"}, {"court_id": "-2"}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual((await self.client.get(path, params={**query, **invalid}, headers=headers)).status_code, 422)
+        self.assertFalse(self.gateway.writes)
+
+    async def test_course_totals_group_matching_sessions_before_pagination(self):
+        from main_agent.cloud.calendar_sync import CalendarEvent
+        from main_agent.cloud.campus_timetable import format_timetable
+        headers, _ = await self.account()
+        timestamp = datetime.fromisoformat("2026-11-24T09:00:00+08:00")
+        events = [CalendarEvent(str(n), f"课程{n % 13}", timestamp, timestamp + timedelta(hours=1), "A101", "课程")
+                  for n in range(26)]
+        query = {"service": "schedule", "date": "2026-11-24", "group_by_course": True}
+        with patch("main_agent.cloud.campus_timetable.course_events", return_value=events):
+            first = await self.client.get("/v1/minta/timetable", params=query, headers=headers)
+            second = await self.client.get("/v1/minta/timetable", params={**query, "page": 2}, headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        one, two = first.json(), second.json()
+        self.assertEqual((one["course_count"], one["total"], one["has_more"], two["has_more"]), (13, 26, True, False))
+        counts = {course["name"]: course["sessions"] for course in (*one["courses"], *two["courses"])}
+        self.assertEqual(counts, {f"课程{n}": 2 for n in range(13)})
+        self.assertIn("13 门不同课程，合计 26 次课", format_timetable(one))
+
+    async def test_campus_activity_introductions_are_searchable_and_used_in_chat(self):
+        headers, _ = await self.account()
+        _, conversation = await self.conversation(headers)
+        day = classroom_times()["starts_at"][:10]
+        other_day = (datetime.fromisoformat(day) + timedelta(days=1)).date().isoformat()
+        description = "学习底片冲洗，现场体验暗房冲印。"
+        updated = "带上自己的底片，现场体验暗房冲印并交流照片。"
+        self.gateway.activities = [
+            {"id": "photo-session", "name": "摄影分享会", "description": description, "location": "影像工作室",
+             "starts_at": f"{day}T16:00", "ends_at": f"{day}T17:30", "capacity": 10, "remaining": 8},
+            {"id": "film-screening", "name": "校园短片放映", "description": "放映之后会介绍摄影分享会。",
+             "location": "放映厅", "starts_at": f"{other_day}T16:00", "ends_at": f"{other_day}T18:00",
+             "capacity": 20, "remaining": 20},
+        ]
+
+        async def activities(**filters):
+            response = await self.client.get("/v1/minta/timetable", params={"service": "activity", **filters}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        exact = await activities(target="《摄影分享会》")
+        self.assertIsNone(exact["date"])
+        self.assertEqual([(row["resource_id"], row["description"]) for row in exact["rows"]], [("photo-session", description)])
+        self.assertEqual((await activities(target="暗房"))["rows"][0]["resource_id"], "photo-session")
+        self.assertEqual((await activities(target="摄影分享会", date=other_day))["rows"], [])
+        self.assertEqual((await activities(all_dates="true"))["total"], 2)
+        self.gateway.activities[0]["remaining"] = 0
+        full = await activities(all_dates=True, occupied_only=True)
+        active = await activities(all_dates=True, available_only=True)
+        self.assertEqual([r["resource_id"] for r in full["rows"]], ["photo-session"])
+        self.assertEqual([r["resource_id"] for r in active["rows"]], ["film-screening"])
+        self.gateway.activities[0]["remaining"] = 8
+        self.assertEqual([r["resource_id"] for r in (await activities(all_dates=True, min_remaining=9))["rows"]],
+                         ["film-screening"])
+
+        async def complete(messages, tools):
+            self.assertFalse(tools)
+            system = messages[0].content
+            if "范围判断" in system:
+                return Message("assistant", '{"campus":true}')
+            self.assertIn("活动简介", system)
+            payload = json.loads(messages[-1].content)
+            if payload["query"] == "这个活动是做什么的？":
+                self.assertTrue(any("摄影分享会" in item["content"] for item in payload["history"]))
+            return Message("assistant", '{"timetable_query":{"service":"activity","target":"摄影分享会"}}')
+
+        async def local_capabilities(registrations):
+            return registrations
+
+        runner = CampusRunner.with_model(SimpleNamespace(complete=complete),
+                                         campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
+        worker = WorkerPool(self.store, runner, self.config)
+
+        async def ask(query):
+            sent = await self.submit(headers, conversation, query=query)
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await worker.process(await self.store.claim())
+            reply = await self.client.get(f"/v1/runs/{sent.json()['id']}", headers=headers)
+            run = reply.json()
+            self.assertEqual(run["result_status"], "completed", run)
+            return run["messages"][-1]["content"]
+
+        with patch("main_agent.cloud.runner.load_subagent_capabilities", local_capabilities):
+            first = await ask("摄影分享会是什么时候？")
+            self.assertIn(description, first)
+            self.gateway.activities[0]["description"] = updated
+            followup = await ask("这个活动是做什么的？")
+            self.assertIn("活动简介", followup)
+            self.assertIn(updated, followup)
+            self.assertNotIn(description, followup)
+        self.assertFalse(self.gateway.writes)
+
+        template = self.gateway.activities[0]
+        self.gateway.activities = [
+            {**template, "id": f"activity-{index}", "description": "完整简介。" * 200}
+            for index in range(12)
+        ]
+        first_page = await activities(all_dates="true")
+        other_page = await activities(all_dates="true", page="2")
+        self.assertTrue(first_page["has_more"])
+        self.assertEqual(first_page["total"], 12)
+        first_ids = {row["resource_id"] for row in first_page["rows"]}
+        self.assertTrue(first_ids.isdisjoint(row["resource_id"] for row in other_page["rows"]))
+        self.assertLess(len(json.dumps(first_page, ensure_ascii=False, separators=(",", ":"))), 8_000)
+
     async def test_startup_reads_current_action_registrations(self):
         @asynccontextmanager
         async def stub_model():
@@ -273,6 +475,50 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                     campus = build.call_args.kwargs["campus_chat"]
                     self.assertEqual("classroom.start" in await campus.registered_actions(), present)
             self.assertEqual(publish.call_count, 2)
+
+    async def test_demo_chat_reads_activities_and_stock_and_cannot_borrow_books(self):
+        response = await self.client.post("/v1/auth/demo", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        headers = {"Authorization": "Bearer " + response.json()["access_token"]}
+        _, conversation = await self.conversation(headers)
+        day = classroom_times()["starts_at"][:10]
+        self.gateway.activities = [
+            {"id": "demo-activity", "name": "演示讲座", "description": "介绍如何组织一次校园展映。",
+             "location": "放映厅", "starts_at": f"{day}T16:00", "ends_at": f"{day}T17:00",
+             "capacity": 10, "remaining": 10},
+        ]
+
+        async def complete(messages, tools):
+            self.assertFalse(tools)
+            system = messages[0].content
+            if "范围判断" in system:
+                return Message("assistant", '{"campus":true}')
+            self.assertIn("campus_timetable", system)
+            if "馆藏" in json.loads(messages[-1].content)["query"]:
+                return Message("assistant", '{"timetable_query":{"service":"library_catalog","target":"馆藏"}}')
+            return Message("assistant", '{"timetable_query":{"service":"activity","target":"演示讲座"}}')
+
+        async def local_capabilities(registrations):
+            return registrations
+
+        runner = CampusRunner.with_model(SimpleNamespace(complete=complete),
+                                         campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
+        worker = WorkerPool(self.store, runner, self.config)
+
+        async def ask(query):
+            sent = await self.submit(headers, conversation, query)
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await worker.process(await self.store.claim())
+            result = await self.client.get(f"/v1/runs/{sent.json()['id']}", headers=headers)
+            return result.json()["messages"][-1]["content"]
+
+        with patch("main_agent.cloud.runner.load_subagent_capabilities", local_capabilities):
+            self.assertIn("如何组织一次校园展映", await ask("演示讲座是做什么的？"))
+            stock = await ask("《馆藏》现在还有几本可借？")
+            self.assertIn("| 馆藏 | 作者 | 2 册 | 2 册 |", stock)
+            self.assertNotIn("private", stock)
+            self.assertIn("请登录正式账号", await ask("帮我借《馆藏》两周。"))
+        self.assertFalse(self.gateway.writes)
 
     async def test_discovery_uses_live_registrations(self):
         campus = CampusChat(self.app.state.campus_ops, self.app.state.auth)
@@ -361,6 +607,12 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
 
             self.assertEqual((await self.start(bob, "club", "this-term")).status_code, 200)
             self.assertEqual((await report(alice))["activities"]["items"], [])
+            mine = {"service": "my_activities"}
+            mine_path = "/v1/minta/timetable"
+            self.assertEqual((await self.client.get(mine_path, params=mine, headers=alice)).json()["rows"], [])
+            bob_events = await self.client.get(mine_path, params=mine, headers=bob)
+            self.assertEqual(bob_events.status_code, 200, bob_events.text)
+            self.assertEqual([r["resource_id"] for r in bob_events.json()["rows"]], ["this-term"])
             other = await report(bob)
             self.assertEqual(other["activities"]["points"], 4)
             bob_actors = checked_participants[-1]
@@ -401,6 +653,43 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                 teaching = await report(bob)
             self.assertEqual([item["course_id"] for item in teaching["courses"]["items"]], ["C205"])
             self.assertEqual(teaching["total_points"], 6)
+
+    async def test_expired_activity_remains_in_own_calendar_and_report_after_reconciliation(self):
+        alice, _ = await self.account("alice")
+        bob, _ = await self.account("bob")
+        event = {"id": "finished-workshop", "name": "剪辑工作坊", "description": "学习剪辑", "location": "实验室",
+                 "starts_at": "2026-11-22T09:00", "ends_at": "2026-11-22T10:00", "capacity": 4, "remaining": 3, "points": 3}
+        self.gateway.activities = [event]
+        operation = await self.start(alice, "club", event["id"])
+        self.assertEqual(operation.status_code, 200, operation.text)
+        receipt, = self.gateway.records["club"].values()
+        completed = {**receipt, "starts_at": event["starts_at"], "points": 3, "completed_activity": event}
+        self.gateway.activities.clear()
+        self.gateway.records["club"].clear()
+        original_request, original_tool = self.gateway.request, self.gateway.tool
+
+        async def request(method, target, payload=None):
+            if (method, target) == ("POST", "/club/managed/registrations"):
+                return {"registrations": [completed]}
+            return await original_request(method, target)
+
+        async def tool(service, name, args):
+            if service == "schedule":
+                return {"courses": []}
+            return await original_tool(service, name, args)
+
+        with patch.object(self.gateway, "request", request), patch.object(self.gateway, "tool", tool):
+            listed = await self.client.get("/v1/minta/activities", headers=alice)
+            self.assertEqual(listed.json()["items"], [])
+            ops = await self.client.get("/v1/minta/operations?service=club", headers=alice)
+            self.assertEqual(ops.json()["items"][0]["state"], "closed")
+            period = "/v1/calendar/events?start=2026-11-22&end=2026-11-23"
+            item, = (await self.client.get(period, headers=alice)).json()["items"]
+            self.assertEqual((item["name"], item["registration"]), (event["name"], {"id": operation.json()["id"], "state": "completed"}))
+            self.assertEqual((await self.client.get(period, headers=bob)).json()["items"], [])
+            for headers, expected in [(alice, 3), (bob, 0)]:
+                report = await self.client.get("/v1/minta/semester-report", headers=headers)
+                self.assertEqual(report.json()["activities"]["points"], expected)
 
     async def test_calendar_events_tracks_timed_classroom_bookings_and_private_edits(self):
         alice, _ = await self.account("alice")
@@ -449,6 +738,12 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             self.assertEqual({item["id"] for item in items}, {event_id, booking.json()["id"], adjacent.json()["id"]})
             self.assertEqual((await self.client.get(week, headers=bob)).json()["items"], [])
             self.assertNotIn(contact["phone"], str(items))
+            room_query = {"service": "personal", "booking_type": "classroom", "target": "A101", "date": day.isoformat(),
+                          "start_time": "14:00", "end_time": "15:00"}
+            mine = (await self.client.get("/v1/minta/timetable", params=room_query, headers=alice)).json()
+            self.assertTrue(mine["verified"])
+            self.assertEqual([row["resource_id"] for row in mine["rows"]], ["room-a101"])
+            self.assertEqual((await self.client.get("/v1/minta/timetable", params=room_query, headers=bob)).json()["total"], 0)
             other_week = f"{path}?start={day + timedelta(days=1)}&end={day + timedelta(days=8)}"
             self.assertEqual((await self.client.get(other_week, headers=alice)).json()["items"], [])
 
@@ -487,6 +782,62 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         self.assertEqual(deleted.json(), {"deleted": True}, deleted.text)
         final = (await self.client.get(week, headers=alice)).json()["items"]
         self.assertEqual([item["kind"] for item in final], ["classroom"])
+
+    async def test_gym_and_loan_appear_once_in_web_agent_and_calendar_until_closed(self):
+        from main_agent.campus_cluster.action_plan import CAMPUS_TIME_ZONE
+        from main_agent.cloud.calendar_sync import in_calendar_window
+
+        alice, _ = await self.account()
+        bob, _ = await self.account("bob")
+        gym = (await self.start(alice, "gym", "strength", key="gym-calendar")).json()
+        loan = (await self.start(alice, "library", "book-one", duration_days=1)).json()
+        repeat = (await self.start(alice, "gym", "strength", key="gym-calendar")).json()
+        self.assertEqual(repeat["id"], gym["id"])
+        due = datetime.fromisoformat(loan["due_at"]).astimezone(CAMPUS_TIME_ZONE)
+        self.assertTrue(in_calendar_window(due, due, (due, due + timedelta(days=1))))
+        self.assertFalse(in_calendar_window(due, due, (due - timedelta(days=1), due)))
+
+        async def entries(headers, day):
+            response = await self.client.get("/v1/calendar/events", headers=headers,
+                                             params={"start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        export = "/v1/calendar/export.ics"
+        gym_day = datetime.fromisoformat(gym["starts_at"]).date()
+        with patch("main_agent.cloud.calendar_sync.course_events", return_value=[]):
+            for record, kind, agent_kind, day in [(gym, "gym", "gym_booking", gym_day), (loan, "loan_due", "loan_due", due.date())]:
+                items = (await entries(alice, day))["items"]
+                event, = [item for item in items if item["kind"] == kind]
+                self.assertEqual(event["id"], record["id"])
+                if kind == "gym":
+                    self.assertEqual((event["title"], event["location"], event["court_id"]), ("力量训练区", "1 号训练区", "1"))
+                    self.assertEqual(datetime.fromisoformat(event["ends_at"]), datetime.fromisoformat(record["ends_at"]))
+                else:
+                    self.assertEqual(event["starts_at"], event["ends_at"])
+                    self.assertEqual(datetime.fromisoformat(event["starts_at"]), due)
+                self.assertEqual((await entries(bob, day))["items"], [])
+                result = await self.client.get("/v1/minta/timetable", params={"service": "personal", "date": day.isoformat()}, headers=alice)
+                self.assertEqual(result.status_code, 200, result.text)
+                rows = [row for row in result.json()["rows"] if row["kind"] == agent_kind]
+                self.assertEqual([row["name"] for row in rows], [event["title"]])
+            document = await self.client.get(export, headers=alice)
+            self.assertEqual(document.status_code, 200, document.text)
+            self.assertEqual(document.text.count("BEGIN:VEVENT"), 2)
+            self.assertIn("TRANSP:TRANSPARENT", document.text)
+            self.assertIn("LOCATION:1 号训练区", document.text)
+            self.assertIn("SUMMARY:归还《馆藏》", document.text)
+            with patch.object(self.gateway, "request", side_effect=GatewayUncertain):
+                cached = await entries(alice, gym_day)
+                self.assertIn("gym", cached["unavailable_sources"])
+                self.assertIn(gym["id"], {item["id"] for item in cached["items"]})
+                self.assertEqual((await self.client.get(export, headers=alice)).status_code, 503)
+            for record in (gym, loan):
+                closed = await self.client.delete(f"/v1/minta/operations/{record['id']}", headers=alice)
+                self.assertEqual(closed.json()["state"], "closed")
+            self.assertEqual((await entries(alice, gym_day))["items"], [])
+            self.assertEqual((await entries(alice, due.date()))["items"], [])
+            self.assertNotIn("BEGIN:VEVENT", (await self.client.get(export, headers=alice)).text)
 
     async def test_calendar_subscription_keeps_ownership_and_tracks_schedule_changes(self):
         subscriptions = "/v1/calendar/subscriptions"
@@ -549,6 +900,11 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
 
             signup = await self.start(alice, "club", event["id"])
             self.assertEqual(signup.status_code, 200, signup.text)
+            activity_week = "/v1/calendar/events?start=2026-11-15&end=2026-11-22"
+            booked, = (await self.client.get(activity_week, headers=alice)).json()["items"]
+            self.assertEqual((booked["kind"], booked["id"], booked["registration"]),
+                             ("activity", event["id"], {"id": signup.json()["id"], "state": "active"}))
+            self.assertEqual((await self.client.get(activity_week, headers=bob)).json()["items"], [])
             initial = await self.client.get(feed_path, headers=token_headers)
             self.assertEqual(initial.status_code, 200, initial.text)
             self.assertEqual(initial.headers["cache-control"], "no-store")
@@ -581,8 +937,11 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             self.assertIn("DTSTART:20261116T113000Z", updated.text)
             self.assertEqual(activity_uid(initial), activity_uid(updated))
             self.assertNotEqual(initial.headers["etag"], updated.headers["etag"])
+            moved, = (await self.client.get(activity_week, headers=alice)).json()["items"]
+            self.assertEqual(datetime.fromisoformat(moved["starts_at"]), datetime.fromisoformat(event["starts_at"]))
             removed = await self.client.delete(f"/v1/minta/operations/{signup.json()['id']}", headers=alice)
             self.assertEqual(removed.json()["state"], "closed")
+            self.assertEqual((await self.client.get(activity_week, headers=alice)).json()["items"], [])
             self.assertNotIn("校园\\,活动", (await self.client.get(feed_path, headers=token_headers)).text)
             with patch.object(self.gateway, "tool", side_effect=GatewayUncertain):
                 unavailable = await self.client.get(feed_path, headers=cached)
@@ -909,18 +1268,29 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         self.assertEqual(later.json()["state"], "active", later.text)
         self.assertNotIn("user_name", later.json())
         self.assertEqual(len(self.gateway.writes), 2)
+        own = {"service": "personal", "booking_type": "gym", "court_id": second["court_id"]}
+        with patch("main_agent.cloud.campus_timetable.personal_calendar_snapshot", side_effect=AssertionError("无关日程源")):
+            reply = await self.client.get("/v1/minta/timetable", params=own, headers=headers)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertTrue(reply.json()["verified"])
+            self.assertIsNone(reply.json()["date"])
+            self.assertEqual([row["location"] for row in reply.json()["rows"]], [second["court_name"]])
+            other, _ = await self.account("bob")
+            self.assertEqual((await self.client.get("/v1/minta/timetable", params=own, headers=other)).json()["total"], 0)
 
     async def test_gym_chat_keeps_previous_details_and_waits_for_confirmation(self):
         headers, _ = await self.account()
         _, conversation = await self.conversation(headers)
         _, unrelated = await self.conversation(headers, "另一实例")
         first = "帮我预约室内篮球场"
-        when = "明天上午九点"
+        contact = "10000000000"
+        mixed = f"明天吧，老师名字叫某老师，电话号码是 {contact}"
+        when = "上午九点"
         court = "一号场就行"
         change = "改成二号场上午十点"
         day = (datetime.now(UTC) + timedelta(hours=8, days=1)).date().isoformat()
         plan = {"action": "gym.start", "target": "indoor-basketball", "arguments": {}}
-        changes = {when: {"date": day, "start_time": "09:00"}, court: {"court_id": "1"},
+        changes = {when: {"start_time": "09:00", "end_time": "10:00"}, court: {"court_id": 1},
                    change: {"court_id": "2", "start_time": "10:00"}}
         reviews = []
         gateway_request = self.gateway.request
@@ -948,7 +1318,13 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                     self.assertNotIn(first, [item["content"] for item in payload["history"]])
                     return Message("assistant", '{"clarification":"请告诉我是哪项预约。"}')
                 self.assertIn(first, [item["content"] for item in payload["history"]])
-                return Message("assistant", json.dumps({"continue_campus_action": {"arguments": changes[payload["query"]]}}))
+                if "老师名字" in payload["query"]:
+                    self.assertNotIn(contact, payload["query"])
+                    # Even a real open slot cannot supply fields the user never chose.
+                    proposed = {"date": day, "start_time": "09:00", "end_time": "10:00", "court_id": "1"}
+                else:
+                    proposed = changes[payload["query"]]
+                return Message("assistant", json.dumps({"continue_campus_action": {"arguments": proposed}}))
             self.assertEqual([rule["id"] for rule in payload["rules"]], ["campus.action_plan"])
             reviews.append(json.loads(payload["answer"]))
             return action_review("pass")
@@ -970,13 +1346,26 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
               patch.object(self.gateway, "request", catalog)):
             details = await ask(conversation, first)
             self.assertIn("室内篮球场", details["messages"][-1]["content"])
-            self.assertIn("请补充日期、开始时间、场地号", details["messages"][-1]["content"])
+            self.assertIn("哪天来、几点开始、选几号场地", details["messages"][-1]["content"])
             self.assertEqual(details["steps"][0]["result"]["campus_action_draft"]["target"], "室内篮球场")
             self.assertIn("是哪项预约", (await ask(unrelated, when))["messages"][-1]["content"])
             incomplete = await ask(conversation, "确认预约")
-            self.assertIn("请补充日期", incomplete["messages"][-1]["content"])
+            self.assertIn("哪天来", incomplete["messages"][-1]["content"])
+            dated = await ask(conversation, mixed)
+            prompt = dated["messages"][-1]["content"]
+            self.assertIn("室内篮球场", prompt)
+            self.assertIn(day, prompt)
+            self.assertIn("几点开始、选几号场地", prompt)
+            self.assertNotIn("哪天来", prompt)
+            self.assertNotIn(contact, prompt)
+            self.assertEqual(dated["steps"][0]["result"]["campus_action_draft"]["arguments"], {"date": day})
             details = await ask(conversation, when)
-            self.assertIn("请补充场地号", details["messages"][-1]["content"])
+            prompt = details["messages"][-1]["content"]
+            self.assertIn("09:00", prompt)
+            self.assertIn("选几号场地", prompt)
+            self.assertNotIn("几点开始", prompt)
+            self.assertEqual(details["steps"][0]["result"]["campus_action_draft"]["arguments"],
+                             {"date": day, "start_time": "09:00"})
             self.assertFalse(reviews)
             self.assertFalse(self.gateway.writes)
             preview = await ask(conversation, court)
@@ -1000,6 +1389,7 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         lookup = "现在有乒乓球馆吗"
         selection = "我要预定4号桌的9点到10点"
         court_only = "我要预定4号桌"
+        cancel = "取消我刚订的4号桌"
         wrong_range = f"我要预约{day}室内乒乓球馆4号桌的9点到11点"
         original = self.gateway.request
 
@@ -1028,6 +1418,8 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                 route_inputs.append(payload)
                 if payload["query"] == lookup:
                     route = {"timetable_query": {"service": "gym", "target": "乒乓球馆", "date": day}}
+                elif payload["query"] == cancel:
+                    route = {"campus_action": {"action": "gym.close", "target": "table-tennis", "arguments": {"court_id": "4"}}}
                 else:
                     self.assertIn(payload["query"], (selection, court_only, wrong_range))
                     arguments = {"court_id": "4"}
@@ -1041,7 +1433,13 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                 return Message("assistant", json.dumps(route, ensure_ascii=False))
             self.assertEqual([rule["id"] for rule in payload["rules"]], ["campus.action_plan"])
             proposal = json.loads(payload["answer"])
-            if proposal["target"] == "table-tennis":
+            if proposal["action"] == "gym.close":
+                record = json.loads(next(item["content"] for item in payload["evidence"] if item["id"] == "campus-action-target"))
+                self.assertEqual(record["id"], proposal["target"])
+                self.assertEqual(record["booking"]["court_id"], "4")
+                self.assertEqual(record["booking"]["starts_at"][:16], f"{day}T09:00")
+                self.assertEqual(set(record["booking"]), {"resource_id", "court_id", "court_name", "starts_at", "ends_at"})
+            elif proposal["target"] == "table-tennis":
                 slot = json.loads(payload["evidence"][0]["content"])
                 self.assertEqual((slot["venue_id"], slot["date"], slot["court_id"]), ("table-tennis", day, "4"))
             return action_review("pass")
@@ -1078,6 +1476,9 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             completed = await ask(conversation, "确认预约")
             self.assertEqual(completed["result_status"], "completed", completed)
             self.assertEqual([args["slot_id"] for _, _, args in self.gateway.writes], [f"{day}_4_0900"])
+            cancellation = await ask(conversation, cancel)
+            self.assertIn("请确认取消", cancellation["messages"][-1]["content"])
+            self.assertEqual(len(self.gateway.writes), 1)
 
     async def test_library_search_and_account_loans_are_available_in_the_bound_skill(self):
         self.gateway.books.extend(
@@ -1092,6 +1493,12 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         second_page = (await self.client.get(path, params=filters, headers=other)).json()
         self.assertEqual((second_page["total"], second_page["page"]), (9, 2))
         self.assertEqual([item["id"] for item in second_page["items"]], ["book-9"])
+        self.gateway.books.append({"id": "empty-book", "title": "Python 参考资料", "author": "Eric Matthes",
+                                   "category": "计算机与技术", "category_id": "computing", "total_copies": 0})
+        available_page = await self.client.get(path, params={**filters, "available_only": "true"}, headers=other)
+        self.assertEqual((available_page.json()["total"], available_page.json()["items"][0]["id"]), (9, "book-9"))
+        specific = await self.client.get(path, params={"q": "empty-book"}, headers=other)
+        self.assertEqual(specific.json()["items"][0]["available_copies"], 0)
         self.assertEqual({category["id"] for category in second_page["categories"]}, {"literature", "computing"})
         self.assertEqual((await self.client.get(path, params={"page": 0}, headers=other)).status_code, 422)
         self.assertEqual((await self.client.get(path + "?q=x&q=y", headers=other)).status_code, 422)
@@ -1312,6 +1719,12 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             elif query == time_text:
                 self.assertTrue(request["has_draft"])
                 decision, target, arguments = "fill", "", period
+            elif query == "下午两点到三点":
+                decision, target, arguments = "fill", "", {"starts_at": "14:00", "ends_at": "15:00"}
+            elif query in {"后天吧", "改到大后天"}:
+                if query == "后天吧":
+                    self.assertEqual((request["times"]["starts_at"], request["times"]["ends_at"]), ("14:00", "15:00"))
+                decision, target, arguments = "fill", "", {"date": period["starts_at"][:10]}
             elif "帮我预约A103" in query:
                 self.assertTrue(request["has_draft"])
                 self.assertIn("<phone-1>", query)
@@ -1409,11 +1822,167 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             self.assertEqual((await ask("确认预约"))["result_status"], "needs_input")
             self.assertEqual(len(self.gateway.writes), 2)
 
+            await ask("帮我预约一个教室")
+            clock_only = await ask("下午两点到三点")
+            self.assertIn("预约哪一天", clock_only["messages"][-1]["content"])
+            await ask("后天吧")
+            await ask("A101")
+            occupied = await ask(f"我的指导老师是测试教师，联系电话是{phone}。")
+            self.assertIn("已占用", occupied["messages"][-1]["content"])
+            self.assertFalse(occupied["steps"][0]["result"].get("classroom_confirmation"))
+            changed = await ask("改到大后天")
+            self.assertTrue(changed["steps"][0]["result"]["classroom_confirmation"])
+            self.assertIn("14:00–15:00", changed["messages"][-1]["content"])
+            self.assertEqual(len(self.gateway.writes), 2)
+            self.assertEqual((await ask("确认预约"))["result_status"], "completed")
+            expected_start = (datetime.fromisoformat(period["starts_at"]) + timedelta(days=1)).isoformat() + "+08:00"
+            self.assertEqual(self.gateway.writes[-1][2]["starts_at"], expected_start)
+
+    async def test_library_and_activity_follow_the_venue_booking_workflow(self):
+        student, _ = await self.account()
+        _, conversation = await self.conversation(student)
+        date = classroom_times()["starts_at"][:10]
+        activity = {"id": "photo-session", "name": "摄影分享会", "description": "介绍", "location": "活动中心",
+                    "starts_at": f"{date}T16:00", "ends_at": f"{date}T17:00", "capacity": 5, "remaining": 5}
+        self.gateway.activities.append(activity)
+        small_talk = "顺便解释一下什么是 ISBN"
+        decisions = {
+            "我想借本书，先借五天": {"campus_action": {"action": "library.start", "arguments": {"duration_days": 9}}},
+            "接着刚才的借书，书是《馆藏》": {"continue_campus_action": {"target": "馆藏", "arguments": {"duration_days": 11}}},
+            "借期改成十五天": {"continue_campus_action": {"arguments": {"duration_days": "15"}}},
+            "改成两天吧": {"continue_campus_action": {"arguments": {"duration_days": 2}}},
+            "还是借《馆藏》": {"continue_campus_action": {"target": "馆藏"}},
+            "给我报名一个活动": {"campus_action": {"action": "club.start"}},
+            "摄影分享会": {"continue_campus_action": {"action": "club.start", "target": ""}},
+        }
+
+        async def complete(messages, tools):
+            self.assertEqual(tools, [])
+            system = messages[0].content
+            if system.startswith("你是 MainAgent。"):
+                return Message("assistant", '{"decision":"other"}')
+            if system.startswith("你是中传校园助手。结合本轮请求"):
+                return Message("assistant", "ISBN 是国际标准书号。")
+            payload = json.loads(messages[-1].content)
+            query = payload.get("query")
+            if "范围判断" in system:
+                return Message("assistant", '{"general":true}' if query == small_talk else '{"campus":true}')
+            if system.startswith("你负责校园智能体路由。"):
+                if query == "接着刚才的借书，书是《馆藏》":
+                    self.assertTrue(payload["campus_action_draft_interrupted"])
+                    self.assertEqual(payload["campus_action_draft"]["arguments"], {"duration_days": "五天"})
+                if query == small_talk:
+                    return Message("assistant", '{"general":true}')
+                return Message("assistant", json.dumps(decisions[query], ensure_ascii=False))
+            self.assertTrue(system.startswith("你是独立的答案评审器"), system)
+            return action_review("pass")
+
+        async def local_capabilities(registrations):
+            return registrations
+
+        runner = CampusRunner.with_model(SimpleNamespace(complete=complete),
+                                         campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
+        worker = WorkerPool(self.store, runner, self.config)
+
+        async def ask(query):
+            sent = await self.submit(student, conversation, query=query)
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await worker.process(await self.store.claim())
+            return (await self.client.get(f"/v1/runs/{sent.json()['id']}", headers=student)).json()
+
+        with patch("main_agent.cloud.runner.load_subagent_capabilities", local_capabilities):
+            draft = await ask("我想借本书，先借五天")
+            self.assertIn("书名或馆藏编号", draft["messages"][-1]["content"])
+            self.assertIn("借期 5 天", draft["messages"][-1]["content"])
+            self.assertEqual((await ask(small_talk))["result_status"], "completed")
+            preview = await ask("接着刚才的借书，书是《馆藏》")
+            self.assertIn("借期 5 天", preview["messages"][-1]["content"])
+            self.assertIn("借阅人", preview["messages"][-1]["content"])
+            invalid = await ask("借期改成十五天")
+            self.assertIn("1 到 14", invalid["messages"][-1]["content"])
+            self.assertEqual((await ask("确认借阅"))["result_status"], "needs_input")
+            updated = await ask("改成两天吧")
+            self.assertIn("借期 2 天", updated["messages"][-1]["content"])
+            self.assertEqual((await ask("确认报名"))["result_status"], "needs_input")
+            self.assertFalse(self.gateway.writes)
+            self.gateway.books[0]["total_copies"] = 0
+            unavailable = await ask("确认借阅")
+            self.assertIn("没有可借副本", unavailable["messages"][-1]["content"])
+            self.assertFalse(self.gateway.writes)
+            self.gateway.books[0]["total_copies"] = 2
+            self.assertIn("借期 2 天", (await ask("还是借《馆藏》"))["messages"][-1]["content"])
+            loan = await ask("确认借阅")
+            self.assertEqual(loan["result_status"], "completed", loan)
+            self.assertIn("前归还", loan["messages"][-1]["content"])
+            self.assertEqual(self.gateway.writes[0][2]["duration_days"], 2)
+
+            draft = await ask("给我报名一个活动")
+            self.assertIn("活动编号或名称", draft["messages"][-1]["content"])
+            signup = await ask("摄影分享会")
+            self.assertIn("活动中心", signup["messages"][-1]["content"])
+            self.assertIn("16:00–17:00", signup["messages"][-1]["content"])
+            activity.update(starts_at=f"{date}T17:00", ends_at=f"{date}T18:00")
+            updated = await ask("确认报名")
+            self.assertEqual(updated["result_status"], "needs_input", updated)
+            self.assertIn("17:00–18:00", updated["messages"][-1]["content"])
+            self.assertEqual(len(self.gateway.writes), 1)
+            registered = await ask("确认报名")
+            self.assertEqual(registered["result_status"], "completed", registered)
+            self.assertIn("已加入个人日程", registered["messages"][-1]["content"])
+            self.assertEqual((await ask("确认报名"))["result_status"], "needs_input")
+            self.assertEqual([write[:2] for write in self.gateway.writes],
+                             [("library", OPERATIONS["library"].create), ("club", OPERATIONS["club"].create)])
+
+    async def test_quoted_library_request_continues_across_sentences_and_confirms_once(self):
+        student, _ = await self.account()
+        _, conversation = await self.conversation(student)
+        self.gateway.books = [
+            {"id": "b-006", "title": "围城", "author": "钱锺书", "total_copies": 3},
+            {"id": "b-notes", "title": "围城阅读笔记", "author": "编者", "total_copies": 2},
+        ]
+
+        async def unexpected_model_call(_messages, _tools):
+            self.fail("有明确书名和借期的请求可直接准备确认单")
+
+        campus = CampusChat(self.app.state.campus_ops, self.app.state.auth)
+        runner = CampusRunner.with_model(SimpleNamespace(complete=unexpected_model_call), campus_chat=campus)
+        worker = WorkerPool(self.store, runner, self.config)
+
+        async def ask(query):
+            sent = await self.submit(student, conversation, query=query)
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await worker.process(await self.store.claim())
+            return (await self.client.get(f"/v1/runs/{sent.json()['id']}", headers=student)).json()
+
+        missing = await ask("帮我借《围城阅读》。借两周")
+        self.assertIn("没有找到这本书", missing["messages"][-1]["content"])
+        self.assertNotIn("pending_campus_action", missing["steps"][0]["result"])
+
+        preview = await ask("帮我借一本 《围城》。借两周")
+        self.assertEqual(preview["result_status"], "needs_input", preview)
+        self.assertEqual(preview["steps"][0]["result"]["pending_campus_action"],
+                         {"action": "library.start", "target": "b-006", "arguments": {"duration_days": "14"}})
+        self.assertIn("借期 14 天", preview["messages"][-1]["content"])
+        self.assertFalse(self.gateway.writes)
+
+        invalid = await ask("帮我借一本《围城》。借三周")
+        self.assertIn("1 到 14 天", invalid["messages"][-1]["content"])
+        self.assertEqual((await ask("确认借阅"))["result_status"], "needs_input")
+        self.assertFalse(self.gateway.writes)
+
+        corrected = await ask("请帮我借阅《围城》，2 个星期。")
+        self.assertIn("借期 14 天", corrected["messages"][-1]["content"])
+        self.assertEqual((await ask("确认借阅"))["result_status"], "completed")
+        self.assertEqual((await ask("确认借阅"))["result_status"], "needs_input")
+        self.assertEqual([(service, args["book_id"], args["duration_days"]) for service, _, args in self.gateway.writes],
+                         [("library", "b-006", 14)])
+
     async def test_routed_action_uses_one_review_and_confirmation_in_its_own_conversation(self):
         student, _ = await self.account()
         _, conversation = await self.conversation(student)
         _, other_conversation = await self.conversation(student, "另一实例")
         planned = {"action": "library.start", "target": "馆藏", "arguments": {"duration_days": "十二天"}}
+        expected_prepared = {**planned, "target": "book-one", "arguments": {"duration_days": "12"}}
         reviews, decisions, confirmation_reviews = [], [], []
 
         request = "把刚才那本借给我十二天吧。"
@@ -1433,6 +2002,9 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                     return Message("assistant", '{"decision":"confirm","plan":{"target":"另一册"}}')
                 if query in {natural_confirmation, "确认。"}:
                     return Message("assistant", '{"decision":"confirm"}')
+                if query == "算了,先不借。把谢谢翻成英文。":
+                    self.assertEqual(dialogue["active_action"], "library.start")
+                    return Message("assistant", '{"decision":"abandon","followup":"把谢谢翻成英文。"}')
                 return Message("assistant", '{"decision":"other"}')
             if "范围判断" in system:
                 query = json.loads(messages[-1].content)["query"]
@@ -1459,7 +2031,11 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                 confirmation_reviews.append((confirmation["plan"]["action"], confirmation["previous_reply_is_preview"]))
                 return action_review("pass", "campus.action_confirmation")
             self.assertEqual([rule["id"] for rule in review["rules"]], ["campus.action_plan"])
-            self.assertEqual(candidate, planned)
+            self.assertEqual(candidate, expected_prepared)
+            if candidate["action"] == "library.close":
+                self.assertIn("归还图书", review["messages"][0]["content"])
+            raw = next(item for item in review["evidence"] if item["id"] == "campus-intent-parameters")
+            self.assertEqual(json.loads(raw["content"]), planned)
             reviews.append(planned)
             return action_review("fail" if len(reviews) == 1 else "pass")
 
@@ -1516,6 +2092,9 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
 
             request = f"麻烦把《馆藏》还回去，并{followup}。"
             planned = {**planned, "action": "library.close", "arguments": {}}
+            records = await self.client.get("/v1/minta/operations?service=library", headers=student)
+            self.assertEqual(records.status_code, 200, records.text)
+            expected_prepared = {**planned, "target": records.json()["items"][0]["id"]}
             pending = await ask(conversation, request)
             self.assertEqual(pending["result_status"], "partial", pending)
             self.assertIn("归还期限是最迟还书日期", pending["messages"][-1]["content"])
@@ -1525,3 +2104,12 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             self.assertEqual(len(reviews), 3)
             self.assertEqual(confirmation_reviews, [("library.start", False), ("library.close", True)])
             self.assertEqual(self.gateway.writes[-1][:2], ("library", OPERATIONS["library"].close))
+
+            preview = await ask(other_conversation, "帮我借一本《馆藏》。借两周。")
+            self.assertIn("确认借阅", preview["messages"][-1]["content"])
+            withdrawn = await ask(other_conversation, "算了，先不借。把谢谢翻成英文。")
+            self.assertIn("已撤下", withdrawn["messages"][-1]["content"])
+            self.assertIn("好的。", withdrawn["messages"][-1]["content"])
+            late = await ask(other_conversation, "确认借阅")
+            self.assertIn("没有待确认", late["messages"][-1]["content"])
+            self.assertEqual(len(self.gateway.writes), 2)

@@ -47,7 +47,7 @@ async def search_digest(**params):
     result = await digest_request("/api/campus-desk/search", params=params)
     if not isinstance(result.get("revision"), dict) or not isinstance(result.get("items"), list):
         raise ValueError("校园日报检索回复无效")
-    return result
+    return {**result, "revision": {**result["revision"], "scope": "all_indexed_sources"}}
 
 
 async def search_campus_digest(_context: SkillContext, args: CampusDigestInput) -> ToolResult:

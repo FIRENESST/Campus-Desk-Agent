@@ -8,8 +8,10 @@ from dataclasses import replace
 from datetime import datetime
 from time import monotonic
 
-from ..campus_cluster.action_plan import CAMPUS_ACTION_CONFIRMATION, CAMPUS_ACTION_DETAILS, CAMPUS_TIME_ZONE, CampusActionPlan
-from ..campus_cluster.activity_time import campus_minute
+from ..campus_cluster.action_plan import (
+    BOOKING_CONFIRMATIONS, CAMPUS_ACTION_CONFIRMATION, CAMPUS_ACTION_DETAILS, CAMPUS_TIME_ZONE, CampusActionPlan,
+)
+from ..campus_cluster.activity_time import campus_datetime, campus_minute
 from ..campus_cluster.agents.campus_services import CampusServicesAgent
 from ..campus_cluster.capabilities import scope_actions
 from ..campus_cluster.contracts import Status
@@ -18,8 +20,9 @@ from ..campus_cluster.library_catalog import (
     matches_search, page_slice, search_terms,
 )
 from ..campus_cluster.subskills.minta_campus import (
-    CAMPUS_ACTION, CAMPUS_STATUS, CLASSROOM_CONFIRMATION, CLASSROOM_END_FIELD, CLASSROOM_PENDING, CLASSROOM_START_FIELD,
-    CampusIntent, GymSlotsQuery, LibraryStatusQuery, ROOM_FIELD, TEACHER_NAME_FIELD, TEACHER_PHONE_FIELD, name_key,
+    ACTION_REGISTRATIONS, CAMPUS_ACTION, CAMPUS_STATUS, CLASSROOM_CONFIRMATION, CLASSROOM_END_FIELD, CLASSROOM_PENDING, CLASSROOM_START_FIELD,
+    CampusIntent, GymSlotsQuery, LibraryStatusQuery, QUOTED_BOOK, ROOM_FIELD, TEACHER_NAME_FIELD, TEACHER_PHONE_FIELD, name_key,
+    redact_classroom_contact,
 )
 from ..campus_cluster.subskills.campus_street_view import CAMPUS_STREET_VIEW
 from ..campus_cluster.subskills.campus_timetable import CAMPUS_TIMETABLE
@@ -28,7 +31,7 @@ from ..reliability.models import ToolResult
 from .auth import Principal
 from .campus_profiles import GRADES
 from .campus_timetable import CampusTimetable
-from .campus_planning import draft_target_is_grounded, pending_campus_action
+from .campus_planning import campus_action_draft_turn, draft_target_is_grounded, pending_campus_action
 from .chat_effects import ChatEffect, add_effect, lock_effect_run, resolve_effect
 from .errors import ServiceError
 from .minta_clubs import ClubCommand, change_club, list_clubs
@@ -48,11 +51,16 @@ CLUB_UNDO = {"register": "撤销社团登记", "update": "恢复社团原资料"
              "restore": "重新归档社团", "restore_activity": "重新归档活动"}
 CLUB_FIELDS = ("name", "category", "description")
 ACTIVITY_FIELDS = ("name", "description", "location", "starts_at", "ends_at", "capacity")
-ACTION_REGISTRATIONS = {action.id: action for action in CAMPUS_ACTION.actions}
+GYM_FIELD_FORMATS = {
+    "date": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
+    "start_time": re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"),
+    "court_id": re.compile(r"[1-9][0-9]?"),
+}
 ACTION_DETAIL_ERRORS = frozenset({
     "minta_target_required", "classroom_target_required", "classroom_reservation_required",
     "gym_reservation_required", "gym_slot_required", "gym_slot_unavailable", "gym_slot_time_mismatch",
     "invalid_loan_days", "club_activity_time_required", "club_fields_required",
+    "library_no_copies", "club_activity_full",
 })
 REGISTRATION_TTL = 5.0
 CHINESE_LOAN_DAYS = {label: day for day, label in enumerate(
@@ -88,16 +96,25 @@ def gym_slot_label(item):
     return f"{item['court_name']} · {start:%Y-%m-%d %H:%M}–{end:%H:%M}（北京时间）"
 
 
+def gym_preferences(fields):
+    values = {key: value for key, pattern in GYM_FIELD_FORMATS.items()
+              if (value := fields.get(key)) and pattern.fullmatch(value)}
+    clock, court = values.get("start_time"), values.get("court_id")
+    return "、".join(value for value in (values.get("date"), f"{clock} 开始" if clock else None,
+                                        f"{court} 号场地" if court else None) if value)
+
+
 class CampusInputRequired(ServiceError):
-    def __init__(self, message: str, plan: CampusActionPlan, code=CAMPUS_ACTION_CONFIRMATION, *, target_name=""):
+    def __init__(self, message: str, plan: CampusActionPlan, code=CAMPUS_ACTION_CONFIRMATION, *, target_name="", booking=None):
         super().__init__(422, code, message)
         self.plan = plan
         self.target_name = target_name
+        self.booking = booking
 
 
-def classroom_slot_label(start, end):
-    finish = f"{end:%H:%M}" if end.date() == start.date() else f"{end:%m月%d日 %H:%M}"
-    return f"{start:%m月%d日 %H:%M}–{finish}"
+def booking_interval_label(start, end):
+    finish = f"{end:%H:%M}" if end.date() == start.date() else f"{end:%Y-%m-%d %H:%M}"
+    return f"{start:%Y-%m-%d %H:%M}–{finish}"
 
 
 def match_names(item):
@@ -195,6 +212,8 @@ class CampusChat:
             who = await self.principal(context)
         except ServiceError:
             return scope_actions(agents, None, {})
+        if who.is_demo:
+            return scope_actions(agents, None, {})
         live = await self.registered_actions()
         return scope_actions(agents, who.role.value, {CAMPUS_ACTION.name: live & ACTION_REGISTRATIONS.keys()})
 
@@ -207,36 +226,52 @@ class CampusChat:
         return registration, access
 
     @staticmethod
-    def _classroom_details(intent, registration, access, *, live):
+    def _classroom_details(intent, access, *, live):
         if intent.action == "close":
             return None if intent.target else "请告诉我要取消的预约编号或教室。"
         supplied = {ROOM_FIELD: intent.target, TEACHER_NAME_FIELD: intent.fields.get("name"),
                     TEACHER_PHONE_FIELD: intent.fields.get("phone"),
                     CLASSROOM_START_FIELD: intent.fields.get("starts_at"), CLASSROOM_END_FIELD: intent.fields.get("ends_at")}
-        missing = [field for field in access.required_fields if not supplied.get(field)]
+        missing = {field for field in access.required_fields if not supplied.get(field)}
         if not missing:
             return None
-        examples = {ROOM_FIELD: "A101", TEACHER_NAME_FIELD: "老师姓名：…", TEACHER_PHONE_FIELD: "电话：…",
-                    CLASSROOM_START_FIELD: "开始时间：明天 14:00", CLASSROOM_END_FIELD: "结束时间：明天 16:00"}
-        example = "，".join(examples[field] for field in missing)
-        availability = f"校园服务支持{registration.label}。" if live else f"{registration.label}服务暂未就绪。"
-        return f"{availability}请直接在这里回复{'、'.join(missing)}。例如「{example}」。"
+        questions = []
+        if not live:
+            questions.append("教室预约服务暂时还没就绪，可以先把信息补齐。")
+        else:
+            target = redact_classroom_contact(intent.target, pending=True)
+            known = [f"「{target}」"] if target else []
+            if supplied[CLASSROOM_START_FIELD] or supplied[CLASSROOM_END_FIELD]:
+                known.append("你给的时间")
+            if known:
+                questions.append(f"{'和'.join(known)}我记下了。")
+        if ROOM_FIELD in missing:
+            questions.append("你想约哪间教室？发教室编号或名称就行。")
+        times = [label for field, label in ((CLASSROOM_START_FIELD, "开始时间"), (CLASSROOM_END_FIELD, "结束时间"))
+                 if field in missing]
+        if times:
+            questions.append(f"再告诉我{'和'.join(times)}，按北京时间就好。")
+        contacts = [field for field in (TEACHER_NAME_FIELD, TEACHER_PHONE_FIELD) if field in missing]
+        if contacts:
+            questions.append(f"还需要{'和'.join(contacts)}，我会用来核对预约所需的教师凭据。")
+        return "".join(questions)
 
     async def principal(self, context):
         row = await self.ops.db.run(lambda c: c.execute(
-            """SELECT s.id AS session_id,u.role FROM runs r JOIN conversations v ON v.id=r.conversation_id
+            """SELECT s.id AS session_id,u.role,u.is_demo FROM runs r JOIN conversations v ON v.id=r.conversation_id
             JOIN agent_instances i ON i.id=v.instance_id JOIN users u ON u.id=v.user_id
             JOIN auth_sessions s ON s.id=r.initiator_session_id AND s.user_id=u.id
             WHERE r.id=%s AND r.worker_id=%s AND r.conversation_id=%s AND i.id=%s AND u.id=%s
             AND r.status='running' AND r.lease_expires_at>now() AND r.cancel_requested_at IS NULL
             AND i.status='active' AND u.is_active AND s.revoked_at IS NULL AND s.expires_at>now()
-            AND (%s=FALSE OR u.verified_at IS NOT NULL)""",
+            AND u.is_demo = (s.auth_method='demo')
+            AND CASE WHEN u.is_demo THEN %s ELSE (%s=FALSE OR u.verified_at IS NOT NULL) END""",
             (context.run_id, context.worker_id, context.conversation_id, context.instance_id, context.user_id,
-             self.auth.settings.require_verified_email),
+             self.auth.settings.demo_login_enabled, self.auth.settings.require_verified_email),
         ).fetchone())
         if not row:
             raise ServiceError(401, "minta_login_required", "请在当前登录账号下重新发起校务请求。")
-        who = Principal(context.user_id, row["session_id"], UserRole(row["role"]))
+        who = Principal(context.user_id, row["session_id"], UserRole(row["role"]), row["is_demo"])
         if self.ops.access:
             await self.ops.access.profiles.require_ready(who)
         return who
@@ -346,9 +381,12 @@ class CampusChat:
         async def action(_skill_context, args):
             reason, pending = None, None
             target_name = ""
+            booking = None
             registration, access = None, None
+            confirmed_booking = False
             try:
                 who = await self.principal(context)
+                who.require_member()
                 intent = CampusIntent.from_plan(args.plan)
                 if intent.service is not None:
                     registration, access = self._access(who, intent.service, intent.action)
@@ -357,16 +395,20 @@ class CampusChat:
                     if confirm_first and args.plan.action != "classroom.start" and not intent.target:
                         if registration.id not in await self.registered_actions():
                             raise ServiceError(503, "minta_action_unavailable", "这项校园办理暂时无法提交，请稍后再试。")
-                        raise ServiceError(422, "minta_target_required", self._ask_target(registration, access))
+                        raise ServiceError(422, "minta_target_required", self._ask_target(registration, access, intent.fields))
                 elif intent.action not in {"start", "close"} or intent.fields:
                     raise ServiceError(422, "minta_invalid_fields", "请写明办理对象和所需资料。")
                 if intent.service == "clubs":
                     content, status = await self.manage(context, who, intent, confirm_first=confirm_first)
                 else:
-                    if intent.service == "gym" and intent.action == "start" and not confirm_first:
-                        if pending_campus_action(context.history) != args.plan:
+                    preview = None
+                    if not confirm_first and args.plan.action in BOOKING_CONFIRMATIONS:
+                        confirmed_booking = pending_campus_action(context.history) == args.plan
+                        if intent.service == "gym" and not confirmed_booking:
                             raise ServiceError(422, "gym_confirmation_required", "请先核对场馆、日期、时段、场地号和预约人。")
-                    content, status = await self.operate(context, who, intent, confirm_first=confirm_first)
+                        if confirmed_booking:
+                            preview = (campus_action_draft_turn(context.history) or {}).get("campus_action_preview")
+                    content, status = await self.operate(context, who, intent, confirm_first=confirm_first, preview=preview)
             except ServiceError as exc:
                 content = exc.message
                 if exc.code in {CLASSROOM_PENDING, CLASSROOM_CONFIRMATION, CAMPUS_ACTION_CONFIRMATION}:
@@ -374,12 +416,17 @@ class CampusChat:
                 if isinstance(exc, CampusInputRequired):
                     pending = exc.plan.model_dump()
                     target_name = exc.target_name
-                if (confirm_first and registration is not None and args.plan.action != "classroom.start"
+                    booking = exc.booking
+                if args.plan.action == "classroom.start" and (
+                    exc.code == "teacher_credential_unverified" or confirm_first and exc.code == "minta_target_required"
+                ):
+                    reason = CLASSROOM_PENDING
+                if ((confirm_first or confirmed_booking) and registration is not None and args.plan.action != "classroom.start"
                         and exc.code in ACTION_DETAIL_ERRORS):
                     draft = exc.plan if isinstance(exc, CampusInputRequired) else args.plan
                     if not draft_target_is_grounded(context, args.plan, draft):
                         draft = draft.model_copy(update={"target": ""})
-                        content = self._ask_target(registration, access)
+                        content = self._ask_target(registration, access, draft.arguments)
                     reason, pending = CAMPUS_ACTION_DETAILS, draft.model_dump()
                 if exc.code == "club_write_unconfirmed":
                     status = Status.PARTIAL
@@ -389,13 +436,34 @@ class CampusChat:
                 status = Status.NEEDS_INPUT
                 content = "请写明办理对象和所需资料，也可以在校园应用里填写。"
             return json.dumps({"status": status.value, "message": content, "reason": reason, "pending_plan": pending,
-                               "target_name": target_name}, ensure_ascii=False)
+                               "target_name": target_name, **({"booking": booking} if booking else {})}, ensure_ascii=False)
 
         return await agent.execute_action(str(context.conversation_id), plan, action)
 
     @staticmethod
-    def _ask_target(registration, access):
+    def _ask_target(registration, access, fields):
+        if registration.id == "library.start":
+            question = "你想借哪本书？告诉我书名或馆藏编号就行。"
+            if "duration_days" not in fields:
+                return question + f"你也可以选 {MIN_LOAN_DAYS} 到 {MAX_LOAN_DAYS} 天的借期，默认 {DEFAULT_LOAN_DAYS} 天。"
+            try:
+                days = library_duration(fields["duration_days"])
+            except ServiceError as exc:
+                return question + exc.message
+            return f"好，借期 {days} 天我记下了。{question}"
+        if registration.id == "club.start":
+            return "你想报哪场活动？告诉我活动编号或名称，我帮你查一下名额。"
+        if registration.id == "gym.start":
+            known = gym_preferences(fields)
+            intro = f"你选的{known}我记下了。" if known else ""
+            return intro + "你想约哪个场馆？发场馆名称给我，我帮你看看可约时段。"
         return f"可以{registration.label}。请告诉我{access.required_fields[0]}。"
+
+    async def _booking_identity(self, who):
+        account = await self.ops.access.profiles.account(who) if self.ops.access else {}
+        role = "教师" if who.role == "teacher" else "学生"
+        name = account.get("full_name") or account.get("display_name") or ""
+        return f"{name}（{role}）" if name else f"当前登录的{role}账号"
 
     @staticmethod
     def _confirm_action(registration, target, fields, pending):
@@ -420,14 +488,14 @@ class CampusChat:
         return [(service, record) for record in records if record["state"] in OPEN_RECORD
                 and (record["resource_id"] in resource_ids or target in match_names(record))]
 
-    async def operate(self, context, who, intent, *, confirm_first=False):
+    async def operate(self, context, who, intent, *, confirm_first=False, preview=None):
         live = await self.registered_actions()
         if intent.service == "gym" and intent.action == "start" and not intent.target:
             raise ServiceError(422, "gym_venue_required",
                                "想预约哪个场馆？可以选大学生活动中心、室内篮球场或室内羽毛球场等。")
         if intent.service == "classroom":
             registration, access = self._access(who, intent.service, intent.action)
-            if clarification := self._classroom_details(intent, registration, access, live=registration.id in live):
+            if clarification := self._classroom_details(intent, access, live=registration.id in live):
                 code = CLASSROOM_PENDING if intent.action == "start" else "classroom_target_required"
                 raise ServiceError(422, code, clarification)
             if context.attempt > 1 and not confirm_first:
@@ -446,11 +514,14 @@ class CampusChat:
             raise ServiceError(503, "minta_action_unavailable", "这项校园办理暂时无法提交，请稍后再试。")
         for service in services:
             self._access(who, service, intent.action)
+        exact_book = intent.service == "library" and intent.action == "start" and QUOTED_BOOK.fullmatch(target)
         choices = await asyncio.gather(*(self.matching(who, service, name_key(target), intent.action,
-                                                     allow_partial=confirm_first) for service in services))
+                                                     allow_partial=confirm_first and not exact_book) for service in services))
         empty = "没有找到匹配的个人记录。" if intent.action == "close" else "没有找到这个项目，请提供完整名称。"
         if intent.action == "start" and services == ("classroom",):
             empty = "没有找到对应的教室，请核对教室编号或名称。"
+        elif intent.action == "start" and services == ("library",):
+            empty = "馆藏里没有找到这本书。请核对书名，或发给我馆藏编号。"
         matches = [match for group in choices for match in group]
         if intent.service == "gym" and intent.action == "close":
             matches = [match for match in matches if gym_matches_slot(intent.fields, match[1].get("slot_id"))]
@@ -469,7 +540,7 @@ class CampusChat:
         registration, access = self._access(who, service, intent.action)
         if service == "classroom" and intent.service is None and intent.action == "start":
             intent = replace(intent, service=service, target=item["id"])
-            if clarification := self._classroom_details(intent, registration, access, live=True):
+            if clarification := self._classroom_details(intent, access, live=True):
                 raise ServiceError(422, CLASSROOM_PENDING, clarification)
         loan_days = None
         if registration.id == "library.start":
@@ -480,6 +551,16 @@ class CampusChat:
                     raise
                 draft = replace(intent, target=item["title"]).to_plan()
                 raise CampusInputRequired(exc.message, draft, exc.code) from None
+            if item["available_copies"] <= 0:
+                raise CampusInputRequired(
+                    f"《{item['title']}》当前没有可借副本。请换一本书，已有借期可以继续使用。",
+                    replace(intent, target=item["title"]).to_plan(), "library_no_copies",
+                )
+        if registration.id == "club.start" and item["remaining"] <= 0:
+            raise CampusInputRequired(
+                f"「{item['name']}」的报名名额已满。请告诉我想换成哪个活动。",
+                replace(intent, target=item["name"]).to_plan(), "club_activity_full",
+            )
         classroom_times = None
         classroom_label = ""
         if registration.id == "classroom.start":
@@ -493,9 +574,15 @@ class CampusChat:
                 raise ServiceError(422, CLASSROOM_PENDING, exc.message) from None
             if classroom_times[0] <= datetime.now(CAMPUS_TIME_ZONE):
                 raise ServiceError(422, CLASSROOM_PENDING, "该预约时段已开始，请重新提供开始和结束时间。")
-            classroom_label = classroom_slot_label(*classroom_times)
+            if confirm_first:
+                intervals = await self.ops.classroom_periods([item], *classroom_times)
+                if intervals is None:
+                    raise ServiceError(503, "minta_unavailable", "暂时无法确认教室空闲时间，请稍后重试。")
+                if intervals[item["id"]]:
+                    raise ServiceError(409, CLASSROOM_PENDING, "该教室在所选时段已占用。请换一个时段或教室。")
+            classroom_label = booking_interval_label(*classroom_times)
         elif registration.id == "classroom.close" and item.get("starts_at"):
-            classroom_label = classroom_slot_label(campus_minute(item["starts_at"]), campus_minute(item["ends_at"]))
+            classroom_label = booking_interval_label(campus_minute(item["starts_at"]), campus_minute(item["ends_at"]))
         gym_slot_id = None
         gym_label = gym_slot_label(item) if service == "gym" else ""
         if registration.id == "gym.start":
@@ -506,16 +593,29 @@ class CampusChat:
                     draft = replace(intent, target=item["name"]).to_plan()
                     raise CampusInputRequired(exc.message, draft, exc.code) from None
                 raise
-            if confirm_first:
-                account = await self.ops.access.profiles.account(who) if self.ops.access else {}
-                role = "教师" if who.role == "teacher" else "学生"
-                name = account.get("full_name") or account.get("display_name") or ""
-                identity = f"{name}（{role}）" if name else f"当前登录的{role}账号"
-                pending = CampusActionPlan(action=registration.id, target=item["id"], arguments=intent.fields)
-                raise CampusInputRequired(
-                    f"预约人：{identity}。请核对「{item['name']} · {gym_label}」。回复「确认」或「确认预约」提交。",
-                    pending, target_name=item["name"],
+            if confirm_first or preview is not None:
+                identity = await self._booking_identity(who)
+                content = f"预约人：{identity}。请核对「{item['name']} · {gym_label}」。回复「确认」或「确认预约」提交。"
+                if confirm_first or preview != content:
+                    pending = CampusActionPlan(action=registration.id, target=item["id"], arguments=intent.fields)
+                    raise CampusInputRequired(content, pending, target_name=item["name"])
+        if (confirm_first or preview is not None) and registration.id in {"library.start", "club.start"}:
+            target_name = item.get("title") or item["name"]
+            identity = await self._booking_identity(who)
+            if loan_days is not None:
+                arguments = {"duration_days": str(loan_days)}
+                label = f"借阅人：{identity}。请核对「{target_name}」，借期 {loan_days} 天。"
+            else:
+                arguments = {}
+                slot_label = booking_interval_label(
+                    *(campus_datetime(item[key]).astimezone(CAMPUS_TIME_ZONE) for key in ("starts_at", "ends_at")),
                 )
+                label = f"报名人：{identity}。请核对「{target_name} · {item['location']} · {slot_label}（北京时间）」。"
+            command = BOOKING_CONFIRMATIONS[registration.id]
+            content = label + f"回复「确认」「{command}」或「确认办理」提交。"
+            if confirm_first or preview != content:
+                pending = CampusActionPlan(action=registration.id, target=item["id"], arguments=arguments)
+                raise CampusInputRequired(content, pending, target_name=target_name)
         if confirm_first:
             target_name = item.get("resource_name") or item.get("title") or item.get("name") or intent.target
             if registration.id == "classroom.start":
@@ -524,28 +624,23 @@ class CampusChat:
                     tail = re.sub(r"\D", "", intent.fields["phone"])[-4:]
                     contact = f"，老师姓名为「{intent.fields['name']}」，电话尾号 {tail}"
                 pending = CampusActionPlan(action=registration.id, target=item["id"])
+                identity = await self._booking_identity(who)
                 raise CampusInputRequired(
-                    f"你要预约「{target_name} · {classroom_label}（北京时间）」{contact}。请回复「确认」或「确认预约」提交。",
+                    f"预约人：{identity}。请核对「{target_name} · {classroom_label}（北京时间）」{contact}。"
+                    "回复「确认」或「确认预约」提交。",
                     pending, CLASSROOM_CONFIRMATION,
                 )
-            if loan_days is not None:
-                pending = CampusActionPlan(action=registration.id, target=item["id"],
-                                           arguments={"duration_days": str(loan_days)})
-                raise CampusInputRequired(
-                    f"请确认借阅「{target_name}」，借期 {loan_days} 天。回复「确认」或「确认办理」提交。", pending,
-                    target_name=target_name,
-                )
-            if registration.id == "gym.close":
+            if intent.action == "close":
                 pending = CampusActionPlan(action=registration.id, target=item["id"])
-                raise CampusInputRequired(
-                    f"请确认取消「{target_name}{' · ' + gym_label if gym_label else ''}」。回复「确认」或「确认办理」提交。",
-                    pending, target_name=target_name,
-                )
-            if registration.id == "classroom.close":
-                pending = CampusActionPlan(action=registration.id, target=item["id"])
-                label = f"{target_name} · {classroom_label}" if classroom_label else target_name
-                raise CampusInputRequired(f"请确认取消「{label}」。回复「确认」或「确认办理」提交。", pending,
-                                          target_name=target_name)
+                slot_label = gym_label or classroom_label
+                label = f"{target_name} · {slot_label}" if slot_label else target_name
+                action_label = "取消" if service in {"gym", "classroom"} else registration.label
+                booking = {key: item[key] for key in ("resource_id", "court_id", "court_name") if item.get(key) is not None}
+                for key in ("starts_at", "ends_at", "due_at"):
+                    if value := item.get(key):
+                        booking[key] = campus_datetime(value).astimezone(CAMPUS_TIME_ZONE).isoformat()
+                raise CampusInputRequired(f"请确认{action_label}「{label}」。回复「确认」或「确认办理」提交。", pending,
+                                          target_name=target_name, booking=booking)
             pending = CampusActionPlan(action=registration.id, target=item["id"], arguments=intent.fields)
             raise self._confirm_action(registration, target_name, intent.fields, pending)
         await self.auth.rate_limit("minta.operation", str(who.user_id), 30, 60)
@@ -575,23 +670,27 @@ class CampusChat:
             result = await self.ops.close(who, item["id"], effect=ChatEffect(context, f"重新{begin}「{label}」"))
         if result["state"] == ("active" if intent.action == "start" else "closed"):
             term = f"，借期 {result['duration_days']} 天" if loan_days is not None else ""
-            schedule = "该时段已加入个人日程。" if classroom_times else "可在校园应用查看记录。"
+            due_at = result.get("due_at") if loan_days is not None else None
+            if due_at:
+                due = datetime.fromisoformat(due_at).astimezone(CAMPUS_TIME_ZONE)
+                term += f"，请于 {due:%Y-%m-%d %H:%M}（北京时间）前归还"
+            schedule = "已加入个人日程。" if classroom_times or registration.id == "club.start" else "可在校园应用查看记录。"
             return f"已为你{verb}「{label}」{term}。{schedule}", Status.COMPLETED
         if result["state"] == "failed":
             return result["message"] or "这次未能完成，请查看当前状态。", Status.NEEDS_INPUT
         return f"「{label}」的{verb}结果待确认，请在校园应用刷新查看。", Status.PARTIAL
 
     async def prepare_gym(self, who, item, fields):
-        labels = {"date": "日期", "start_time": "开始时间", "court_id": "场地号"}
-        missing = [label for key, label in labels.items() if not fields.get(key)]
-        day, clock, court = (fields.get(key, "") for key in labels)
-        if (day and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day)
-                or clock and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock)
-                or court and not re.fullmatch(r"[1-9][0-9]?", court)):
+        questions = {"date": "哪天来", "start_time": "几点开始", "court_id": "选几号场地"}
+        missing = [question for key, question in questions.items() if not fields.get(key)]
+        day, clock, court = (fields.get(key, "") for key in questions)
+        if any((value := fields.get(key)) and not pattern.fullmatch(value)
+               for key, pattern in GYM_FIELD_FORMATS.items()):
             raise ServiceError(422, "gym_slot_required", "请核对预约日期、开始时间和场地号。")
         if missing:
-            raise ServiceError(422, "gym_slot_required",
-                               f"你想预约「{item['name']}」。请补充{'、'.join(missing)}，也可以在体育馆预约里查看可选时段。")
+            known = gym_preferences(fields)
+            details = f"和你选的{known}" if known else ""
+            raise ServiceError(422, "gym_slot_required", f"「{item['name']}」{details}我记下了。你想{'、'.join(missing)}？")
         slot_id = f"{day}_{court}_{clock.replace(':', '')}"
         slots = (await self.ops.catalog(who, "gym", query=GymSlotsQuery(venue_id=item["id"], date=day)))["items"]
         slot = next((slot for slot in slots if slot["slot_id"] == slot_id and slot["remaining"] > 0), None)

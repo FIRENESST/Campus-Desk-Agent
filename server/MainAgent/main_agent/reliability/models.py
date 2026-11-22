@@ -131,6 +131,7 @@ class ReviewContext:
     rules: tuple[Rule, ...]
     evidence: tuple[Evidence, ...]
     answer: str
+    purpose: Literal["answer", "action_intent"] = "answer"
 
 
 class Reviewer(Protocol):

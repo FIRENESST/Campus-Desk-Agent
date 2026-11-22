@@ -360,7 +360,7 @@ function renderCalendar({ items, request, subscriptionsUnavailable, todo }, ui, 
 
 export const calendarSyncPanel = {
   title: '同步到日历',
-  intro: '可同步课表或授课安排、已报名活动、教室预约和自定义事件。',
+  intro: '可同步课表或授课安排、已报名活动、教室和场馆预约、还书提醒及自定义事件。',
   async load(request, _options, signal) {
     const [subscriptions, todo] = await Promise.all([
       request(subscriptionsPath, { signal }).catch(error => {

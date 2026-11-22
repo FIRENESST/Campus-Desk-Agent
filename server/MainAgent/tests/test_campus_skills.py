@@ -15,9 +15,12 @@ from main_agent.campus_cluster import (
     SkillInput, SkillRegistry, Status, build_campus_cluster,
 )
 from main_agent.campus_cluster.action_plan import CampusActionPlan
+from main_agent.campus_cluster.subskills.campus_timetable import CampusTimetableInput
+from main_agent.cloud.campus_planning import campus_action_draft, recent_read_context
 from main_agent.campus_cluster.capabilities import (
     default_skill_registries, describe_capabilities, publish_default_capabilities, scope_actions,
 )
+from main_agent.campus_cluster.subskills.campus_digest import search_digest
 from main_agent.campus_cluster.subskills.minta_campus import campus_intent, classroom_command_needs_model, redact_classroom_contact
 from main_agent.cloud.runner import CampusRunner, ExecutionContext
 from main_agent.reliability import (
@@ -59,6 +62,78 @@ class ForbiddenTransport:
 
 
 class SkillTests(unittest.IsolatedAsyncioTestCase):
+    async def test_semantic_followup_returns_to_each_specialist_with_the_resolved_question(self):
+        profiles = build_campus_cluster().registry.profiles
+        for profile in profiles:
+            with self.subTest(role=profile.id):
+                full = "接着核对前文用户选择的第二项"
+                model = ScriptModel(Message("assistant", json.dumps({"follow_up": True, "resolved_query": full})),
+                                    Message("assistant", '{"direct":true}'))
+                route = LLMRouter(model, allow_direct=True, read_context={"roles": [profile.id.value]})
+                history = (Message("user", "请给我两个选项"), Message("assistant", "你想看哪个？"))
+                result = await route.route(ClusterRequest("same", "第二项", history=history), profiles)
+                self.assertEqual([s.agent_id for s in result.steps], [profile.id])
+                self.assertEqual(result.resolved_query, full)
+
+    async def test_query_refinement_and_paging_reuse_the_original_conditions(self):
+        profiles = build_campus_cluster().registry.profiles
+        read = {"service": "activity", "date": "2026-11-23", "end_date": "2026-11-25",
+                "target": "摄影", "min_remaining": 2, "page": 2}
+        caps = describe_capabilities(profiles, default_skill_registries())
+        scope = Message("assistant", '{"follow_up":true,"resolved_query":"改查周六还有两个名额的摄影活动"}')
+        history = (Message("user", "有两个名额的摄影活动"), Message("assistant", "以上为第二页。"))
+        for decision in ({"continue_timetable": {"changes": {"date": "2026-11-28"}}},
+                         {"timetable_query": {"service": "activity", "date": "2026-11-28"}}):
+            with self.subTest(decision=decision):
+                model = ScriptModel(scope, Message("assistant", json.dumps(decision)))
+                router = LLMRouter(model, allow_direct=True, allow_action_plans=True, capabilities=AsyncMock(return_value=caps),
+                                   read_context={"roles": ["campus_services"], "lookups": [read]})
+                plan = await router.route(ClusterRequest("chat", "换成周六", history=history), profiles)
+                lookup = plan.timetable_query
+                self.assertEqual((lookup.target, lookup.min_remaining, lookup.date, lookup.end_date, lookup.page),
+                                 ("摄影", 2, "2026-11-28", None, 1))
+                page = await router.route(ClusterRequest("chat", "下一页", history=history), profiles)
+                self.assertEqual((page.timetable_query.page, page.timetable_query.end_date), (3, "2026-11-25"))
+                self.assertEqual(len(model.catalogs), 2)
+        disabled = LLMRouter(ScriptModel(), allow_direct=True, allow_action_plans=True, capabilities=AsyncMock(return_value=[]),
+                             read_context={"roles": ["campus_services"], "lookups": [read]})
+        blocked = await disabled.route(ClusterRequest("chat", "下一页", history=history), profiles)
+        self.assertIsNone(blocked.timetable_query)
+        self.assertIn("不能翻页", blocked.clarification)
+
+    def test_every_timetable_keeps_filters_and_can_change_just_one_field(self):
+        for service in ("classroom", "gym", "activity", "my_activities", "schedule", "personal",
+                        "library_catalog", "library", "my_loans"):
+            with self.subTest(service=service):
+                query = {"service": service, "target": "已选对象", "page": 3}
+                table = {"service": service, "query": query, "rows": []}
+                context = recent_read_context([{"role": "assistant", "content": "上一页", "displayed_timetables": [table]}])
+                result = CampusTimetableInput.continue_lookup(context["lookups"], {"changes": {"page": 4}})
+                self.assertEqual((result.service, result.target, result.page), (service, "已选对象", 4))
+                self.assertEqual(CampusTimetableInput.continue_lookup([query], {"changes": {"target": "另一个"}}).page, 1)
+                with self.assertRaises(ValueError):
+                    CampusTimetableInput.continue_lookup([query, query], {"changes": {"page": 2}})
+                unrelated = [{"role": "assistant", "content": "旧的", "displayed_timetables": [table]},
+                             {"role": "user", "content": "聊点别的"}, {"role": "assistant", "content": "新话题"}]
+                self.assertEqual(recent_read_context(unrelated)["lookups"], [])
+
+    def test_unfinished_club_management_survives_an_interruption_until_closed(self):
+        original = CampusActionPlan(action="clubs.publish_activity", target="摄影社", arguments={"location": "报告厅"})
+        history = [{"role": "user", "content": "发布活动", "campus_action_draft": original.model_dump()},
+                   {"role": "assistant", "content": "请补充活动名称"}, {"role": "user", "content": "换个话题"},
+                   {"role": "assistant", "content": "好的"}]
+        self.assertEqual(campus_action_draft(history), original)
+        history.append({"role": "user", "content": "放弃办理", "campus_action_turn": True})
+        self.assertIsNone(campus_action_draft(history))
+
+    async def test_account_search_distinguishes_global_revision_from_the_articles_returned(self):
+        response = {"revision": {"latest_published_on": "2026-11-16"}, "stale": True,
+                    "items": [{"publisher": "读书会", "published_on": "2026-11-13"}]}
+        with patch("main_agent.campus_cluster.subskills.campus_digest.digest_request", return_value=response):
+            result = await search_digest(source="wechat", account="读书会")
+        self.assertEqual(result["revision"], {"scope": "all_indexed_sources", "latest_published_on": "2026-11-16"})
+        self.assertEqual(result["items"][0]["published_on"], "2026-11-13")
+
     async def test_campus_action_skill_receives_the_structured_plan(self):
         agent = build_campus_cluster().registry.get(AgentId.CAMPUS_SERVICES)
         plan = CampusActionPlan(action="clubs.register", target="摄影社", arguments={"category": "文艺"})

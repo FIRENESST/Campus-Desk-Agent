@@ -2,8 +2,10 @@
 
 import json
 import re
+from datetime import datetime
 
 from ..core import Message
+from .action_plan import CAMPUS_TIME_ZONE
 
 
 MAX_RESOLVED_QUERY_CHARS = 800
@@ -27,6 +29,15 @@ SUPPORT_RESPONSE = (
     "如果前文是校园现场危险或具体暴力威胁，先建议从安全处报警并通知学校保卫处，明确消息是否仍未证实。"
     "只用你能确认的信息，不假定用户的位置，不编造联系方式。"
 )
+
+
+def campus_clock_message() -> Message:
+    return Message("system", (
+        f"当前北京时间为 {datetime.now(CAMPUS_TIME_ZONE):%Y-%m-%d %H:%M}。"
+        "本轮的今天、昨天和明天按此时间理解。用户明确引用的历史日期按其原义理解。"
+        "文章发布日期和资料库最后更新时间各自描述来源，不是当前日期。"
+    ))
+
 
 def resolved_query_message(query: str) -> Message:
     return Message(

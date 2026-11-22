@@ -4,7 +4,7 @@ const panel = byId('panel');
 const sectionPicker = byId('section-picker');
 const adminContent = byId('admin-content');
 const wereadDialog = byId('weread-login');
-const weread = { timer: null, sequence: 0, starting: false, notified: false, session: 'checking', encoded: '', image: '' };
+const weread = { timer: null, sequence: 0, starting: false, notified: false, session: 'checking', limit: null, encoded: '', image: '' };
 const rumorCollection = { timer: null, request: null, statuses: null };
 const rumorSources = [
   ['campus_wall', '校园墙', '请在微信打开「云上校友圈」，在原采集器重新授权，再更新服务端的采集配置。'],
@@ -19,6 +19,11 @@ const wereadSessionLabels = {
   online: '已登录', needs_login: '待扫码', checking: '检测中', unknown: '待核验', unavailable: '暂不可用',
 };
 const wereadActivePhases = new Set(['waiting_scan', 'scanned']);
+const limitReasons = {
+  http_429: '平台返回 HTTP 429', weread_2041: '微信读书返回频率限制码 -2041',
+  upstream_limit: '采集器收到平台限流信号', frequency_hint: '平台提示请求频繁',
+  service_retry: '平台暂时不可用，并指定了重试时间', repeated_403: '连续两轮采集被拒绝（HTTP 403）',
+};
 const wereadLabels = {
   checking: '正在检查微信读书登录状态…', online: '微信读书已登录，校园日报可以读取已关注的公众号。',
   needs_login: '微信读书尚未登录或登录已过期。请使用微信扫码。', unknown: '暂时无法确认微信读书的登录状态。',
@@ -34,7 +39,7 @@ const newRoutingFilters = () => ({ days: 14, status: 'all', agent: '', origin: '
 const state = {
   session: null, view: 'processes', version: 0, idle: null, scope: 'campus', campus: 'classroom', week: 1,
   dataset: 'users', parent: '', search: '', offset: 0,
-  campusProfileSearch: '', campusProfileOffset: 0, clubReviewOffset: 0, clubArchiveOffset: 0,
+  campusProfileSearch: '', campusProfileOffset: 0, clubReviewOffset: 0, clubArchiveOffset: 0, activityOffset: 0,
   photoStatus: 'pending', photoPlace: '', photoPlaceOffset: 0, photoOffset: 0,
   routingFilters: newRoutingFilters(),
 };
@@ -43,6 +48,7 @@ const views = {
   processes: ['运行总览', '查看主管理器登记的进程和后台依赖。', processes],
   data: ['用户与业务数据', '按用户 ID、邮箱或关联 ID 定位 PostgreSQL 记录。', database],
   campus: ['校园服务后端', '管理服务开放范围、教室状态和社团审核。', campus],
+  activities: ['校园活动', '活动按北京时间排列，结束后自动移出列表。', campusActivities],
   wechat: ['公众号采集', '校园日报通过微信读书采集已关注的公众号。', wechatCollection],
   rumor: ['校园传闻管理', '处理待核线索、核对官方来源和发布复核结论。', rumorManagement],
   photos: ['地点照片审核', '按地点查看和审核校园地图的照片投稿。', campusPhotos],
@@ -243,6 +249,7 @@ function setSession(session, message = '') {
   ++weread.sequence;
   weread.starting = weread.notified = false;
   setWeReadSession('checking');
+  weread.limit = null;
   if (wereadDialog.open) wereadDialog.close();
   setWeReadImage('');
   document.body.classList.toggle('workspace-open', Boolean(session));
@@ -262,7 +269,7 @@ function setSession(session, message = '') {
   } else {
     ++state.version;
     state.campusProfileSearch = '';
-    state.campusProfileOffset = state.clubReviewOffset = state.clubArchiveOffset = 0;
+    state.campusProfileOffset = state.clubReviewOffset = state.clubArchiveOffset = state.activityOffset = 0;
     state.photoStatus = 'pending';
     state.photoPlace = '';
     state.photoPlaceOffset = state.photoOffset = 0;
@@ -357,16 +364,52 @@ function wechatCollection(target) {
   badge.id = 'weread-collection-status';
   badge.setAttribute('role', 'status');
   const info = element('div');
-  info.append(element('h2', '微信读书登录状态'), badge);
+  const cadence = element('p', '', 'muted');
+  cadence.id = 'wechat-collection-interval';
+  info.append(element('h2', '微信读书登录状态'), badge, cadence);
   const section = card('', info, button('打开登录二维码', () => openWeReadDialog(true), 'primary'));
   section.classList.add('weread-collection');
-  target.append(section);
+  const limit = element('p');
+  limit.id = 'weread-limit';
+  limit.setAttribute('role', 'status');
+  target.append(section, card('采集限流检测', limit));
   setWeReadSession(weread.session);
+  showWeReadLimit(weread.limit);
   return refreshWeRead();
 }
 
-function showWeReadStatus({ session, phase, qr_png_base64: qr = '' }) {
+function showWeReadLimit(limit) {
+  weread.limit = limit;
+  const line = byId('weread-limit');
+  if (!line) return;
+  const state = limit?.state;
+  line.dataset.state = state || 'unknown';
+  let message = ({ normal: '最近的采集响应未见限流信号。', unobserved: '等待采集器收到首个有效响应。' })[state];
+  if (state === 'limited' || state === 'suspected') {
+    const phase = { shelf: '公众号列表', articles: '文章列表', reader_body: '微信读书正文', public_body: '公众号公开原文' }[limit.operation];
+    const label = state === 'limited' ? '已确认限流' : '疑似限流';
+    const observed = routingDate.format(new Date(limit.observed_at * 1000));
+    const retry = limit.retry_at * 1000;
+    const next = retry > Date.now() ? '最早重试 ' + routingDate.format(new Date(retry)) : '退避期已过，等待采集结果';
+    message = label + ' · ' + phase + '。' + limitReasons[limit.signal] + '。检测于 ' + observed + '，' + next + '（北京时间）。';
+  }
+  const text = message || '暂未取得采集检测状态。';
+  if (line.textContent !== text) line.textContent = text;
+}
+
+function showWeReadStatus({ session, phase, rate_limit: limit, collection_interval_seconds: interval,
+  collection_accounts_per_round: count, collection_request_gap_seconds: gap, qr_png_base64: qr = '' }) {
+  const cadence = byId('wechat-collection-interval');
+  if (cadence) {
+    const every = interval === 60 ? '每分钟' : `每 ${interval / 60} 分钟`;
+    cadence.textContent = '';
+    if (Number.isSafeInteger(interval) && interval > 0) {
+      cadence.textContent = Number.isSafeInteger(count) && Number.isSafeInteger(gap)
+        ? `${every}轮询 ${count} 个公众号，两次请求间隔 ${gap} 秒。` : `${every}轮询一个公众号。`;
+    }
+  }
   setWeReadSession(session);
+  showWeReadLimit(limit);
   if (session === 'online') weread.notified = false;
   if (session === 'needs_login' && !weread.notified && !document.querySelector('dialog[open]')) {
     wereadDialog.showModal();
@@ -404,7 +447,10 @@ async function refreshWeRead(start = false) {
     else delay = 60_000;
   } catch (error) {
     if (sequence !== weread.sequence) return;
-    if (!start) setWeReadSession('unavailable');
+    if (!start) {
+      setWeReadSession('unavailable');
+      showWeReadLimit(null);
+    }
     notice(byId('weread-feedback'), error.message, true);
     byId('weread-start').hidden = false;
     setWeReadImage('');
@@ -509,6 +555,8 @@ function edit(title, fields, save) {
       if (config.max) control.maxLength = config.max;
     } else control = input(config.type || 'text', value, config.max);
     if (config.min) control.minLength = config.min;
+    if (config.minimum != null) control.min = config.minimum;
+    if (config.maximum != null) control.max = config.maximum;
     if (config.autocomplete) control.autocomplete = config.autocomplete;
     control.required = config.required ?? true;
     controls[key] = () => control.multiple ? Array.from(control.selectedOptions, option => option.value) : control.value;
@@ -746,6 +794,57 @@ function editCampusRule(path, title, rule, grades, room) {
   });
 }
 
+const activityAdminPath = '/campus/clubs/activities';
+
+function activityLocalTime(value) {
+  if (!value) return '';
+  const iso = value.replace(' ', 'T');
+  const ms = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : iso + '+08:00');
+  return Number.isFinite(ms) ? new Date(ms + 8 * 3_600_000).toISOString().slice(0, 16) : '';
+}
+
+function editCampusActivity(row) {
+  const id = row?.id || 'campus-' + Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('');
+  const enrolled = row ? row.capacity - row.remaining : 0;
+  edit(row ? '编辑校园活动' : '新增校园活动', [
+    ['name', '活动名称', row?.name, { max: 100 }],
+    ['description', '活动简介', row?.description, { multiline: true, max: 1000 }],
+    ['location', '地点', row?.location, { max: 120 }],
+    ['starts_at', '开始时间（北京时间）', activityLocalTime(row?.starts_at), { type: 'datetime-local' }],
+    ['ends_at', '结束时间（北京时间）', activityLocalTime(row?.ends_at), { type: 'datetime-local' }],
+    ['capacity', enrolled ? `总名额（已有 ${enrolled} 人报名）` : '总名额', row?.capacity ?? 30,
+      { type: 'number', minimum: Math.max(1, enrolled), maximum: 10000 }],
+  ], data => {
+    if (data.ends_at <= data.starts_at) throw new Error('结束时间须晚于开始时间。');
+    if (Date.parse(data.ends_at + '+08:00') <= Date.now()) throw new Error('活动的结束时间已过。');
+    return api(activityAdminPath + '/' + encodeURIComponent(id), { method: 'PATCH', data: {
+      ...data, starts_at: data.starts_at + '+08:00', ends_at: data.ends_at + '+08:00',
+      capacity: Number(data.capacity), ...(row ? { action: 'update', version: row.version } : { action: 'create' }),
+    } });
+  });
+}
+
+async function campusActivities(target) {
+  const list = card('活动列表', button('新增活动', () => editCampusActivity(), 'primary'));
+  target.append(list);
+  let page = await api(activityAdminPath + '?offset=' + state.activityOffset);
+  if (!page.items.length && state.activityOffset > 0 && target.isConnected) {
+    state.activityOffset = 0;
+    page = await api(activityAdminPath + '?offset=0');
+  }
+  list.append(table([['name', '活动名称'], [row => row.club_name || '校园活动', '主办方'],
+    [row => activityLocalTime(row.starts_at).replace('T', ' '), '开始时间'],
+    [row => activityLocalTime(row.ends_at).replace('T', ' ') || '待补全', '结束时间'], ['location', '地点'],
+    [row => `${row.capacity - row.remaining} / ${row.capacity}`, '已报名 / 名额']], page.items, row => [
+    button('编辑', () => editCampusActivity(row)),
+    button('删除', confirmed(`确定删除「${row.name}」？已报名用户的这项安排也会从日程移除。`,
+      () => api(activityAdminPath + '/' + encodeURIComponent(row.id), {
+        method: 'PATCH', data: { action: 'delete', version: row.version },
+      }), '活动已删除。'), 'danger'),
+  ]), pagination(state.activityOffset, page.next_offset, offset => { state.activityOffset = offset; void render(); }));
+}
+
 async function clubReviewTable(target) {
   const { items, next_offset: next } = await api('/campus/clubs/review?offset=' + state.clubReviewOffset);
   target.append(table([['name', '社团'], ['category', '类别'], ['description', '介绍'], ['registrant', '登记人'],
@@ -909,10 +1008,11 @@ async function campusPhotos(target) {
 
 async function campus(target) {
   const resources = [['classroom', '教室'], ['gym', '体育场馆'], ['club', '社团与活动'], ['library', '馆藏'],
-    ['schedule', '模拟课表'], ['map', '校园街景']];
+    ['schedule', '示例课表'], ['map', '校园街景']];
   const selector = select(resources, state.campus);
   selector.addEventListener('change', () => { state.campus = selector.value; void render(); });
   const controls = group(label('业务目录', selector));
+  if (state.campus === 'club') controls.append(button('管理校园活动', () => selectView('activities')));
   if (state.campus === 'schedule') {
     const week = select(Array.from({ length: 20 }, (_, index) => [index + 1, '第 ' + (index + 1) + ' 周']), state.week);
     week.addEventListener('change', () => { state.week = Number(week.value); void render(); });
@@ -1514,8 +1614,14 @@ async function audit(target) {
 function selectView(view) {
   if (!Object.hasOwn(views, view) || view === state.view) return;
   state.view = view;
+  if (location.hash !== '#' + view) history.replaceState(history.state, '', '#' + view);
   adminContent.scrollTop = 0;
   void render();
+}
+
+function selectViewFromUrl() {
+  const view = location.hash.slice(1);
+  selectView(Object.hasOwn(views, view) ? view : 'processes');
 }
 
 const sections = byId('sections');
@@ -1567,4 +1673,6 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+selectViewFromUrl();
+window.addEventListener('hashchange', selectViewFromUrl);
 api('/session').then(setSession).catch(() => {});

@@ -195,9 +195,11 @@ def run_polling(index, sources, stopping, *, workers, ready_at=None):
             idle = [poll for key, poll in polls.items() if key in configured and key not in active]
             idle.sort(key=lambda poll: min(poll.due, poll.backfill_due))
             if idle and len(active) < workers and (ready_at is None or now >= ready_at()):
-                for poll in idle[:workers - len(active)]:
-                    if min(poll.due, poll.backfill_due) > now:
+                for poll in idle:
+                    if len(active) >= workers or min(poll.due, poll.backfill_due) > now:
                         break
+                    if ready_at is not None and now < ready_at(poll.source.key):
+                        continue
                     active[poll.source.key] = pool.submit(poll.run, backfill=poll.backfill_due < poll.due)
             if active:
                 wait(active.values(), timeout=0.5, return_when=FIRST_COMPLETED)

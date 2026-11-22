@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, call, patch
 
 from main_agent.campus_cluster.agents import AGENT_TYPES
 from main_agent.campus_cluster.contracts import AgentId, AgentTask
+from main_agent.campus_cluster.library_catalog import LibraryCatalogQuery, library_catalog
 from main_agent.campus_cluster.subskills import minta_gateway
 from main_agent.minta import MintaResponse
 from main_agent.reliability import InvalidDraftError
@@ -21,6 +22,13 @@ def response(status, body):
 
 
 class MintaSkillTests(unittest.IsolatedAsyncioTestCase):
+    def test_library_catalog_accepts_author_character_variants(self):
+        books = [{"id": "b-006", "title": "围城", "author": "钱锺书", "total_copies": 3, "available_copies": 3}]
+        for author in ("钱钟书", "錢鍾書"):
+            with self.subTest(author=author):
+                catalog = library_catalog(books, LibraryCatalogQuery(q=f"围城 {author}"))
+                self.assertEqual((catalog["total"], catalog["items"][0]["author"]), (1, "钱锺书"))
+
     def test_explicit_club_audience_is_parsed_as_two_fields(self):
         from main_agent.campus_cluster.subskills.minta_campus import campus_intent
 

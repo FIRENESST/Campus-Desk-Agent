@@ -6,12 +6,13 @@ from collections import OrderedDict
 from http.cookiejar import MozillaCookieJar
 from html.parser import HTMLParser
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .collection import _read_json
+from .weread_limits import frequency_hint, http_error_payload
 from .index import (
     ARTICLE_CHALLENGE, MAX_ARTICLE_TEXT, UNAVAILABLE_ARTICLE, _normalize, _reference, _text, _url_key, is_article_placeholder,
 )
@@ -75,11 +76,9 @@ def _download(url, jar_path=None):
                     return "ok", body.decode("utf-8-sig", errors="replace")
                 body.extend(block)
     except HTTPError as error:
-        error.close()
-        if error.code in {401, 403} and jar_path is not None:
-            return "login_required", ""
-        if error.code in {429, 503}:
-            return "temporarily_unavailable", ""
+        with error:
+            if error.code in {401, 403, 429, 503}:
+                return "upstream_error", json.dumps(http_error_payload(error))
     except (OSError, ValueError):
         pass
     return "unavailable", ""
@@ -182,6 +181,8 @@ def _weread_body(text, article):
 
 
 def _collected_text(directory, article):
+    if directory is None:
+        return "", False
     try:
         document = _read_json(directory / "data" / "weread_items.json", {})
     except (OSError, ValueError, RecursionError):
@@ -213,8 +214,9 @@ def _collected_text(directory, article):
 
 
 class WeChatArticles:
-    def __init__(self, index, accounts):
+    def __init__(self, index, accounts, *, limits=None):
         self.index, self.accounts = index, accounts
+        self.limits = limits
         self._read_slot = Lock()
         self._cache_lock = Lock()
         self._cache = OrderedDict()
@@ -223,14 +225,42 @@ class WeChatArticles:
         self._public_wait = 0
         self._public_retries = {}
 
+    def _fetch_body(self, url, jar=None):
+        public = jar is None
+        if self.limits and self.limits.retry_at(public=public) > time():
+            return "temporarily_unavailable", "", None
+        issue, raw = _download(url) if public else _download(url, jar)
+        info = {}
+        if raw.lstrip().startswith("{"):
+            try:
+                info = json.loads(raw)
+            except (ValueError, RecursionError):
+                pass
+        if not isinstance(info, dict):
+            info = {}
+        text, canonical = "", None
+        if issue == "upstream_error":
+            issue = "unavailable" if info.get("_http_status") in (401, 403) else "temporarily_unavailable"
+            if not public and str(info.get("errCode")) in ("-2010", "-2012"):
+                issue = "login_required"
+        elif raw:
+            issue, text, canonical = _parse(raw, from_weread=not public)
+            if issue == "temporarily_unavailable" and not info and frequency_hint(raw[:2048]):
+                info = {"message": "请求频繁"}
+        if self.limits:
+            until = self.limits.observe("public_body" if public else "reader_body", info, body_ok=issue == "ok" and bool(text))
+            if until > time():
+                return "temporarily_unavailable", "", None
+        return issue, text, canonical
+
     def _read_original(self, article, url):
         issue = "unavailable"
         if url:
-            issue, raw = _download(url)
-            if raw:
-                issue, text, canonical = _parse(raw)
-                if text:
-                    return "public_article", text, canonical or url, None
+            issue, text, canonical = self._fetch_body(url)
+            if text:
+                return "public_article", text, canonical or url, None
+            if self.limits and self.limits.retry_at(public=True) > time():
+                return "", "", url, issue
         weread = _WECHAT_ID.fullmatch(article["source_id"] or "")
         if weread is None or article["shared_source"]:
             return "", "", url, issue
@@ -242,9 +272,8 @@ class WeChatArticles:
         _, jar = accounts[self._account_cursor % len(accounts)]
         path = "https://weread.qq.com/web/mp/content?" + urlencode(dict(zip(("bookId", "reviewId"), weread.groups())))
         self._weread_wait = monotonic() + 3
-        issue, raw = _download(path, jar)
-        if raw:
-            issue, text, canonical = _parse(raw, from_weread=True)
+        issue, text, canonical = self._fetch_body(path, jar)
+        if text:
             text = _weread_body(text, article)
             if not is_article_placeholder(text, article["title"], article["publisher"]):
                 return "weread_article", text, canonical or url, None
@@ -305,12 +334,12 @@ class WeChatArticles:
                 url = public_article_url(row["url"])
                 if not url or article_id in self._public_retries:
                     continue
-                issue, raw = _download(url)
-                if raw:
-                    issue, text, canonical = _parse(raw)
-                    if issue == "ok" and text:
-                        self.index.save_article_body(article_id, text, "public_article", canonical or url)
-                        return
+                issue, text, canonical = self._fetch_body(url)
+                if issue == "ok" and text:
+                    self.index.save_article_body(article_id, text, "public_article", canonical or url)
+                    return
+                if self.limits and self.limits.retry_at(public=True) > time():
+                    return
                 self._public_retries[article_id] = now + 6 * 3600
                 if issue == "temporarily_unavailable":
                     self._public_wait = now + 3600

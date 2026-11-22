@@ -13,11 +13,11 @@ from time import time
 from .collection import _read_json
 from .index import _identity, _item
 from .polling import OVERLAP, Entry, Page, PollUnavailable, Source, resume_anchors, source_key
+from .weread_limits import WEREAD_MAINTENANCE_SECONDS, WEREAD_ROUND_SECONDS, WeReadLimits, next_article_poll, record_article_request
 
 
 _LOG = logging.getLogger(__name__)
 _SHELF = "https://weread.qq.com/web/shelf/sync?userVid=&synckey=0"
-WEREAD_POLL_SECONDS = 5 * 60
 _CACHE_FLUSH_SECONDS = 60
 _GLOBAL_STATE = "weread:shared"
 
@@ -87,6 +87,7 @@ class WeReadPoll:
         self._registry_state = {"learned": previous.get("learned", {})}
         self._shared = index.poll_state(_GLOBAL_STATE) or {"pool": previous.get("pool", {})}
         self._blocked_until = 0
+        self.limits = WeReadLimits(index)
 
     def _read_shelf(self, accounts):
         books, usable = {}, set()
@@ -95,6 +96,8 @@ class WeReadPoll:
                 result = json.loads(self.shelf_request(jar, _SHELF))
             except (OSError, TypeError, ValueError):
                 continue
+            if self.limits.observe("shelf", result, now=time()) > time():
+                break
             if not isinstance(result, dict) or result.get("errCode") or not isinstance(result.get("books"), list):
                 continue
             usable.add(name)
@@ -116,10 +119,12 @@ class WeReadPoll:
             if not accounts:
                 self.sources, self._usable_accounts = (), set()
                 return
-            if time() < self._shelf_due:
+            if time() < max(self._shelf_due, self.limits.retry_at()):
                 return
-            self._shelf_due = time() + WEREAD_POLL_SECONDS
+            self._shelf_due = time() + WEREAD_MAINTENANCE_SECONDS
             shelf, self._usable_accounts = self._read_shelf(accounts)
+            if time() < self.limits.retry_at():
+                return
             if not self._usable_accounts:
                 self.sources = ()
                 return
@@ -139,42 +144,52 @@ class WeReadPoll:
         return Source(
             source_key("weread", book_id), partial(self._fetch, target),
             initial_anchors=tuple(resume_anchors(_distinct_articles(previous))),
-            interval_seconds=WEREAD_POLL_SECONDS,
+            interval_seconds=WEREAD_ROUND_SECONDS,
         )
 
-    def ready_at(self):
-        return max(self._blocked_until, self._shared.get("next_at", 0))
+    def ready_at(self, source=None):
+        return max(self._blocked_until, next_article_poll(self._shared, source), self.limits.retry_at())
 
     def _fetch(self, target, cursor):
         now = time()
-        if self.ready_at() > now:
-            raise PollUnavailable(WEREAD_POLL_SECONDS, entire_source=True)
+        key = source_key("weread", target["bookId"])
+        ready = self.ready_at(key)
+        if ready > now:
+            raise PollUnavailable(ready - now, entire_source=True)
         accounts = self.pool.accounts()
         if not accounts or not self._usable_accounts:
-            raise PollUnavailable(WEREAD_POLL_SECONDS, entire_source=True)
+            raise PollUnavailable(WEREAD_MAINTENANCE_SECONDS, entire_source=True)
         # Reload account-level cooldowns which can also be updated by the report package.
         self.pool.state = self.pool._load_state()
         pool_state = self._shared.setdefault("pool", {})
         ready = min(max(pool_state.get(name, {}).get("until", 0),
                         self.pool.state.get(name, {}).get("cooldown_until", 0)) for name, _ in accounts)
         if ready > now:
-            self._blocked_until = min(now + WEREAD_POLL_SECONDS, ready)
-            raise PollUnavailable(WEREAD_POLL_SECONDS, entire_source=True)
-        self._shared["next_at"] = now + WEREAD_POLL_SECONDS
+            self._blocked_until = min(now + WEREAD_MAINTENANCE_SECONDS, ready)
+            raise PollUnavailable(self._blocked_until - now, entire_source=True)
+        record_article_request(self._shared, key, now)
+        self.index.commit_poll(_GLOBAL_STATE, self._shared)
         try:
             offset = cursor or 0
             status, payload, account = self.official.fetch_page(self._shared, target["bookId"], offset)
         finally:
             self.index.commit_poll(_GLOBAL_STATE, self._shared)
-        if status == "limited":
-            _LOG.info("微信读书文章列表已进入上游冷却")
-            raise PollUnavailable(WEREAD_POLL_SECONDS, entire_source=True)
+        if status != "cooling":
+            until = self._shared.get("pool", {}).get(account, {}).get("until", 0) if status == "limited" else 0
+            received = time()
+            observation = payload if status == "ok" or not isinstance(payload, dict) else {
+                k: v for k, v in payload.items() if k != "reviews"
+            }
+            retry_at = self.limits.observe("articles", observation, limited=status == "limited",
+                                           upstream_until=until, now=received)
+            if retry_at > received:
+                raise PollUnavailable(retry_at - received, entire_source=True)
         if status == "expired":
             self._shelf_due = 0
             self._usable_accounts = self._usable_accounts - {account}
-            raise PollUnavailable(WEREAD_POLL_SECONDS, entire_source=True)
+            raise PollUnavailable(WEREAD_MAINTENANCE_SECONDS, entire_source=True)
         if status == "cooling":
-            raise PollUnavailable(WEREAD_POLL_SECONDS, entire_source=True)
+            raise PollUnavailable(WEREAD_MAINTENANCE_SECONDS, entire_source=True)
         if status != "ok" or not isinstance(payload, dict) or not isinstance(payload.get("reviews"), list):
             raise ValueError("微信读书文章列表读取失败")
         parsed = self.official.parse_page(payload)
@@ -185,28 +200,30 @@ class WeReadPoll:
         return page
 
     def _page(self, target, offset, reviews, has_more):
-        records = []
-        book_id, name = target["bookId"], target["name"]
-        registered = (target["account"] or {}).get("name", "")
-        for review in reviews:
-            group = review.get("reviewId") if isinstance(review, dict) else None
-            alias = (f"weread://{book_id}/{group}",) if group else ()
+        def articles(review):
             for review_id, created_at, info in self.official._walk(review):
                 # Parse individually so two links with an identical title and time both survive.
-                article = self.official.parse_page({
+                yield self.official.parse_page({
                     "reviews": [{"reviewId": review_id, "createTime": created_at, "mpInfo": info}],
                 })["articles"][0]
-                if entry := _article(article, book_id, name, registered, alias):
-                    records.append(entry)
-        consumed = len(reviews)
-        more = consumed > 0 and has_more is not False
-        if has_more is None and offset and consumed <= OVERLAP:
-            more = False  # The upstream returned only the tail covered by the overlap.
-        next_offset = offset + max(1, consumed - OVERLAP) if more else None
-        overlap = tuple(
-            f"weread://{book_id}/{group}"
-            for review in reviews[-OVERLAP:]
-            if isinstance(review, dict) and (group := review.get("reviewId"))
-        )
-        unique = {entry.key: entry for entry in _distinct_articles(records)}
-        return Page(tuple(unique.values()), next_offset, overlap)
+        return review_page(target["bookId"], target["name"], (target["account"] or {}).get("name", ""),
+                           offset, reviews, has_more, articles)
+
+
+def review_page(book_id, name, registered, offset, reviews, has_more, articles):
+    records = []
+    for review in reviews:
+        group = review.get("reviewId") if isinstance(review, dict) else None
+        aliases = (f"weread://{book_id}/{group}",) if group else ()
+        for article in articles(review):
+            if entry := _article(article, book_id, name, registered, aliases):
+                records.append(entry)
+    consumed = len(reviews)
+    more = consumed > 0 and has_more is not False
+    if has_more is None and offset and consumed <= OVERLAP:
+        more = False  # The upstream returned only the tail covered by the overlap.
+    next_offset = offset + max(1, consumed - OVERLAP) if more else None
+    overlap = tuple(f"weread://{book_id}/{group}" for review in reviews[-OVERLAP:]
+                    if isinstance(review, dict) and (group := review.get("reviewId")))
+    unique = {entry.key: entry for entry in _distinct_articles(records)}
+    return Page(tuple(unique.values()), next_offset, overlap)

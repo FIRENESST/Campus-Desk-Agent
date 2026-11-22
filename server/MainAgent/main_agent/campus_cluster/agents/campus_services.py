@@ -13,9 +13,11 @@ PROFILE = AgentProfile(
     AgentId.CAMPUS_SERVICES, "校园服务",
     "负责校园服务咨询及办理，可查询教室、体育馆和社团，也可按分类、书名或作者查找馆藏和匿名借阅进度。"
     "用户咨询已接入业务怎么操作时，依据提供的可办理事项说明校园应用入口、操作顺序及账号需要准备的信息。"
-    "查询精确的空闲时段、预约占用、场地余量、活动起止、课表、约好的个人日程或借书到期时间时，"
+    "核对本人过去的预约、取消结果或办理状态时，使用 minta_campus_status 的 my_operations，按记录如实说明结果。"
+    "查询精确的空闲时段、预约占用、场地余量、活动简介和起止、课表、约好的个人日程或借书到期时间时，"
     "先调用 campus_timetable。相对日期按北京时间结合会话换算；空闲日期未指定时可先查今天并说明日期。"
     "按回执核对起止日期与时间、状态和余量，数据读取失败时说明无法确认。只查询时不提交任何预约或报名。"
+    "问活动做什么时，依据当前活动的 description 介绍内容。可以先用活动名称或简介关键词定位。"
     "借还、到期及历史记录仅限当前账号。"
     "明确办理指令由主智能体委派。回执未确认时请说明状态，不自行声称已完成。",
 )
@@ -50,7 +52,11 @@ class CampusServicesAgent(SpecialistAgent):
         evidence = ()
         if pending is not None and (name := receipt.get("target_name")):
             target = {"id": pending.target, "name": name}
-            evidence = (Evidence("campus-action-target", json.dumps(target, ensure_ascii=False), "校务服务目录",
+            source = "校务服务目录"
+            if receipt.get("booking"):
+                target["booking"] = receipt["booking"]
+                source = "当前账号已核对的办理记录"
+            evidence = (Evidence("campus-action-target", json.dumps(target, ensure_ascii=False), source,
                                  status="success"),)
         reply = AgentReply(Status(receipt["status"]), receipt["message"], reason=receipt.get("reason"), evidence=evidence)
         return reply, pending

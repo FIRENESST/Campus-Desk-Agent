@@ -36,7 +36,8 @@ class AuthorizationFinish(BaseModel):
 
 def _task_payload(event):
     start, end = (value.astimezone(CAMPUS_TIME_ZONE) for value in (event.starts_at, event.ends_at))
-    detail = f"{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}（北京时间）"
+    detail = (f"应还时间 {start:%Y-%m-%d %H:%M}（北京时间）" if start == end else
+              f"{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}（北京时间）")
     location = f"<br>地点 {escape(event.location)}" if event.location else ""
 
     def graph_time(value):

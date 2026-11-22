@@ -71,11 +71,9 @@ def project_services(root: Path) -> dict[str, Service]:
                                     digest_install, "server/winctl.py", "runtime/python/python.exe")
     digest_python = digest_dir / "runtime" / "python" / "python.exe"
     digest_args = (str(digest_dir),)
-    digest_ready = digest_python.is_file() and (digest_dir / "server/winctl.py").is_file()
-    if not os.getenv("CAMPUS_DIGEST_DIR") and not digest_ready:
+    if not os.getenv("CAMPUS_DIGEST_DIR") and (not digest_python.is_file() or not (digest_dir / "server/winctl.py").is_file()):
         digest_python = agent / ".venv" / "Scripts" / "python.exe"
-        digest_args = ("--cached",)
-        digest_ready = digest_python.is_file() and (data / "CampusDigest" / "digest.sqlite3").is_file()
+        digest_args = ("--builtin",)
     rumor_install = root / "integrations" / "campus-rumor"
     rumor_dir = _package_directory(root, "CAMPUS_RUMOR_DIR", server / "CampusRumor" / ".runtime" / "delivery",
                                    rumor_install, "app/main.py")
@@ -97,7 +95,7 @@ def project_services(root: Path) -> dict[str, Service]:
         Service("cas-server", root, (str(cas_python), "-B", "-m", "server.CASserver"),
                 listener=True),
         Service("campus-digest", root, (str(digest_python), "-B", "-X", "utf8", "-m", "server.CampusDigest.managed",
-                                         *digest_args), listener=True, start_all=digest_ready),
+                                         *digest_args), listener=True, start_all=digest_python.is_file()),
         Service("campus-rumor", root, (str(rumor_python), "-B", "-X", "utf8", str(server / "CampusRumor" / "managed.py"),
                                        str(rumor_dir)), listener=True,
                 start_all=(rumor_dir / "app" / "main.py").is_file() and rumor_python.is_file()),

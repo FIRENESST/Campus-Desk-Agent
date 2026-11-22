@@ -27,6 +27,7 @@ from MainProcessManager.online_admin_store import (
 )
 from server.CASserver.store import CASStore, STATE_SUBDIR
 from server.CampusDigest.weread_admin import MAX_QR_BASE64, SCAN_PHASES, SESSION_STATES
+from server.CampusDigest.weread_limits import public_limit_status
 
 
 LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -255,6 +256,15 @@ class OnlineAdmin:
             if state not in SESSION_STATES or phase not in SCAN_PHASES:
                 raise ValueError
             result = {"session": state, "phase": phase}
+            interval = payload.get("collection_interval_seconds")
+            if type(interval) is int and 1 <= interval <= 86400:
+                result["collection_interval_seconds"] = interval
+                count = payload.get("collection_accounts_per_round")
+                gap = payload.get("collection_request_gap_seconds")
+                if type(count) is int and type(gap) is int and count >= 2 and 0 < gap * (count - 1) < interval:
+                    result.update(collection_accounts_per_round=count, collection_request_gap_seconds=gap)
+            if (limit := public_limit_status(payload.get("rate_limit"))) is not None:
+                result["rate_limit"] = limit
             encoded = payload.get("qr_png_base64")
             if action == "login" and phase == "waiting_scan" and isinstance(encoded, str) and len(encoded) <= MAX_QR_BASE64:
                 if base64.b64decode(encoded, validate=True).startswith(b"\x89PNG\r\n\x1a\n"):
@@ -327,7 +337,7 @@ class OnlineAdmin:
     async def _campus_controls(self, request, action, user_id, workers):
         fields = request.query_params.multi_items()
         offset = fields[0][1] if len(fields) == 1 and fields[0][0] == "offset" else "0"
-        if fields and (action not in {"club_reviews", "club_archives"} or fields != [("offset", offset)]
+        if fields and (action not in {"club_reviews", "club_archives", "activity_list"} or fields != [("offset", offset)]
                        or not re.fullmatch(r"[0-9]{1,5}", offset)):
             raise InterfaceError(422, "invalid_query", "分页参数无效")
         record = request.path_params.get("record_id")

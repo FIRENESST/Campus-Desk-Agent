@@ -7,11 +7,12 @@ import logging
 import os
 import re
 import signal
+import socket
 import sqlite3
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Event, Thread
 from time import monotonic
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -19,7 +20,8 @@ from .collection import SourceCatalog
 from .index import DigestIndex
 from .polling import POLL_SECONDS, run_polling
 from .weread_admin import WeReadAdmin
-from .weread_poll import WEREAD_POLL_SECONDS, LegacyOfficialCache, WeReadPoll
+from .weread_limits import COLLECTION_CADENCE, WEREAD_MAINTENANCE_SECONDS
+from .weread_poll import LegacyOfficialCache, WeReadPoll
 from .wechat_article import ARTICLE_MAX_CHARS, WeChatArticles, public_article_url
 
 
@@ -89,7 +91,7 @@ def _account_filters(query_string):
 
 def _feed(index, filters, followed=()):
     data = index.read(**filters, followed=followed)
-    data.update(page_size=_WECHAT_PAGE_SIZE, refresh_seconds=POLL_SECONDS, collection_interval_seconds=WEREAD_POLL_SECONDS)
+    data.update(page_size=_WECHAT_PAGE_SIZE, refresh_seconds=POLL_SECONDS, **COLLECTION_CADENCE)
     return data
 
 
@@ -252,21 +254,69 @@ class _CachedHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/healthz":
-            return self._json(200, {"ok": True, "collection_paused": True})
         self.send_error(404)
 
     def do_POST(self):
         self.send_error(404)
 
 
+class _CachedServer(ThreadingHTTPServer):
+    def server_bind(self):
+        if os.name == "nt":
+            # SO_REUSEADDR allows two Windows servers to listen on the very same port.
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def _serve_cached(index, port):
     articles = WeChatArticles(index, lambda: ())
     handler = _handler(_CachedHandler, index, None, os.getenv("MPM_RUNTIME_STATUS_KEY", ""), articles)
-    with ThreadingHTTPServer(("127.0.0.1", port), handler) as httpd:
+    with _CachedServer(("127.0.0.1", port), handler) as httpd:
         httpd.wechat_slots = BoundedSemaphore(64)
         print(f"校园日报已在 127.0.0.1:{port} 启动，仅提供缓存查询。请恢复 Windows 采集包以继续更新。", flush=True)
         httpd.serve_forever()
+
+
+def _serve_builtin(index, port, session_dir):
+    from .builtin import CampusSites, ReaderFeed
+    from .reader_session import ReaderSession, jar_cookies, read_json
+
+    session = ReaderSession(session_dir)
+    reader = ReaderFeed(index, session)
+    admin = WeReadAdmin(session.accounts, jar_cookies, read_json, session.status, session.start, limits=reader.limits)
+    articles = WeChatArticles(index, session.accounts, limits=reader.limits)
+    stopping = Event()
+
+    class Base(_CachedHandler):
+        def do_GET(self):
+            if self.path == "/healthz":
+                return self._json(200, {"ok": True, "mode": "builtin"})
+            super().do_GET()
+
+    handler = _handler(Base, index, admin, os.getenv("MPM_RUNTIME_STATUS_KEY", ""), articles)
+    with _CachedServer(("127.0.0.1", port), handler) as httpd:
+        httpd.wechat_slots = BoundedSemaphore(64)
+        httpd.timeout = 0.5
+        sites = SourceCatalog(CampusSites)
+        threads = (
+            Thread(target=run_polling, args=(index, sites.public_sources, stopping), kwargs={"workers": 24}),
+            Thread(target=run_polling, args=(index, reader.sources, stopping), kwargs={"workers": 1, "ready_at": reader.ready_at}),
+            Thread(target=_fill_wechat_bodies, args=(articles, stopping)),
+        )
+        for sig in {signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", signal.SIGINT)}:
+            signal.signal(sig, lambda *_: stopping.set())
+        for thread in threads:
+            thread.start()
+        print(f"校园日报内置采集已在 127.0.0.1:{port} 启动。", flush=True)
+        try:
+            while not stopping.is_set():
+                httpd.handle_request()
+        finally:
+            stopping.set()
+            session.close()
+            for thread in threads:
+                thread.join()
 
 
 def _runner(scheduler, index):
@@ -305,19 +355,30 @@ def _fill_wechat_bodies(articles, stopping):
             articles.prefetch_public()
         except (OSError, sqlite3.Error) as exc:
             logging.getLogger(__name__).warning("公众号公开原文索引暂不可用（%s）", type(exc).__name__)
-        stopping.wait(WEREAD_POLL_SECONDS)
+        stopping.wait(WEREAD_MAINTENANCE_SECONDS)
 
 
 def main():
     parser = argparse.ArgumentParser(description="运行受主管理器管理的校园日报及其查询索引")
     parser.add_argument("directory", type=Path, nargs="?")
-    parser.add_argument("--cached", action="store_true", help="从现有 SQLite 索引提供只读查询")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--builtin", action="store_true", help="使用内置官网和微信读书采集器")
+    modes.add_argument("--cached", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--cache-only", action="store_true", help="从现有 SQLite 索引提供只读查询")
     parser.add_argument("--port", type=int, default=os.getenv("CAMPUS_DIGEST_PORT") or "8184")
     parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
+    parser.add_argument("--session-dir", type=Path, help="内置采集器的私有账号目录")
     args = parser.parse_args()
     if not 1 <= args.port <= 65_535:
         parser.error("校园日报监听端口必须为 1–65535")
-    if args.cached:
+    if args.builtin:
+        if args.directory is not None:
+            parser.error("内置采集无需 Windows 采集包目录")
+        if args.session_dir is None:
+            from MainProcessManager.control import state_directory
+            args.session_dir = state_directory(None) / "campus-digest"
+        return _serve_builtin(DigestIndex(None, args.index, None), args.port, args.session_dir)
+    if args.cached or args.cache_only:
         if args.directory is not None:
             parser.error("--cached 不需要校园日报程序包目录")
         try:
@@ -351,12 +412,11 @@ def main():
         index = DigestIndex(directory, args.index, serve.api)
         index.refresh()
         runner = _runner(scheduler, index)
-        weread = WeReadAdmin(weread_pool.POOL.accounts, weread_login.jar_cookies, weread_renew.curl,
-                            weread_remote.login_status, weread_remote.start_login)
-
         cache = LegacyOfficialCache(official_collect)
         collector = WeReadPoll(index, official_collect, weread_pool.POOL, weread_renew.curl, cache)
-        articles = WeChatArticles(index, weread_pool.POOL.accounts)
+        weread = WeReadAdmin(weread_pool.POOL.accounts, weread_login.jar_cookies, weread_renew.curl,
+                            weread_remote.login_status, weread_remote.start_login, limits=collector.limits)
+        articles = WeChatArticles(index, weread_pool.POOL.accounts, limits=collector.limits)
         sources = SourceCatalog(collect)
 
         for event in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", signal.SIGINT)):

@@ -1,5 +1,6 @@
 """Validate and search the anonymous library catalog for both the website and tools."""
 
+import re
 import unicodedata
 from collections import Counter
 from datetime import UTC, timedelta
@@ -15,10 +16,46 @@ LIBRARY_PAGE_SIZE, LIBRARY_TOOL_PAGE_SIZE = 8, 6
 LoanDays = Annotated[int, Field(ge=MIN_LOAN_DAYS, le=MAX_LOAN_DAYS)]
 ResourceId = Annotated[str, Field(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9_-]+$")]
 
+_LOAN_NUMBER = r"(?:[+-]?[0-9]+(?:\.[0-9]+)?|[零〇一二两三四五六七八九十百半]+)"
+_LOAN_UNIT = r"(?:个?星期|个?礼拜|周|天)"
+_LOAN_TERM = re.compile(rf"(?<![0-9.]){_LOAN_NUMBER}\s*{_LOAN_UNIT}")
+_LOAN_LABEL = re.compile(rf"(?:借期|借阅天数)\s*(?:是|为|[:=])?\s*({_LOAN_NUMBER})(?![0-9.])")
+_LOAN_REPLY = re.compile(
+    rf"(?:那就|就)?\s*(?:借期(?:改成|改为|是|为|[:=])?|改成借|改为借|改借|改成|改为|先借|借阅|借)?\s*"
+    rf"{_LOAN_NUMBER}\s*{_LOAN_UNIT}\s*(?:吧|就行|就好|即可)?"
+)
+_WEEK_LOAN_DAYS = {"一": "7", "1": "7", "二": "14", "两": "14", "2": "14"}
+_SEARCH_VARIANTS = str.maketrans({"錢": "钱", "锺": "钟", "鍾": "钟", "鐘": "钟", "書": "书"})
+
+
+def loan_duration_update(query: str, title: str = "") -> str | None:
+    """Keep only terms the user supplied, including terms that need a range correction."""
+    text = re.sub(r"《[^》]*》", "", unicodedata.normalize("NFKC", query))
+    title = unicodedata.normalize("NFKC", title).strip("《》 ")
+    if len(title) > 1:
+        text = text.replace(title, "", 1)
+    terms = tuple(dict.fromkeys(re.sub(r"\s+", "", term) for term in _LOAN_TERM.findall(text)))
+    if not terms:
+        labelled = _LOAN_LABEL.search(text)
+        return labelled[1] if labelled else None
+    if len(terms) > 1:
+        return "、".join(terms)[:80]
+    term = terms[0]
+    if term.endswith("天"):
+        return term[:80]
+    return _WEEK_LOAN_DAYS.get(re.match(_LOAN_NUMBER, term)[0], term[:80])
+
+
+def loan_duration_reply(query: str) -> str | None:
+    text = unicodedata.normalize("NFKC", query).strip().rstrip("。.!").strip()
+    return loan_duration_update(text) if _LOAN_REPLY.fullmatch(text) else None
+
 
 class LibraryCatalogQuery(SkillInput):
     q: str = Field(default="", max_length=120, description="按书名、作者或馆藏编号搜索，可用空格组合关键词")
     category: str = Field(default="", max_length=48, description="分类名称或编号，例如文学与小说或 literature")
+    available_only: bool = Field(default=False, description="只列有可借副本的书；查看某本书的实际库存时保留零库存")
+    min_remaining: int = Field(default=0, ge=0, le=1_000_000, description="每种图书的最低可借册数")
     page: int = Field(default=1, ge=1, le=10_000, description="页码，从 1 开始")
 
 
@@ -49,7 +86,7 @@ class LibraryBook(BaseModel):
 
 
 def _search_key(text: str) -> str:
-    normalized = unicodedata.normalize("NFKC", text).casefold()
+    normalized = unicodedata.normalize("NFKC", text).casefold().translate(_SEARCH_VARIANTS)
     return "".join(char for char in normalized if char.isalnum())
 
 
@@ -97,6 +134,7 @@ def library_catalog(books: list, query: LibraryCatalogQuery | None = None, *, pa
     matching = [
         book for book in items
         if (not category or category in {_search_key(book["category_id"]), _search_key(book["category"])})
+        and book["available_copies"] >= max(int(query.available_only), query.min_remaining)
         and matches_search(terms, book["title"], book["author"], book["id"])
     ]
     page_items, page = page_slice(matching, query.page, page_size)

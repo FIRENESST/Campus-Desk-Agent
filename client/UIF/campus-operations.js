@@ -4,7 +4,7 @@ const activitiesPath = '/v1/minta/activities';
 const simulation = '当前使用 MINTA 模拟服务。';
 const liveStates = new Set(['pending', 'uncertain', 'active', 'closing', 'close_uncertain']);
 const registrationLabels = {
-  active: '已报名', pending: '报名处理中', uncertain: '报名待确认',
+  active: '已报名', completed: '已结束', pending: '报名处理中', uncertain: '报名待确认',
   closing: '取消处理中', close_uncertain: '取消待确认',
 };
 const activityTimePattern = /^(\d{4}-\d{2}-\d{2})(?:[T ]((?:[01]\d|2[0-3]):[0-5]\d)(?::[0-5]\d(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})?)?$/;
@@ -70,6 +70,7 @@ function activityTime(value) {
 export function scheduledActivity(activity) {
   const start = activityTime(activity.starts_at);
   const end = activityTime(activity.ends_at);
+  if (activity.kind === 'loan_due') return { ...activity, ...start, end_date: start.date, end_time: start.start_time };
   const hasEnd = Boolean(start.start_time && end.start_time &&
     `${end.date}T${end.start_time}` > `${start.date}T${start.start_time}`);
   return { ...activity, ...start, end_date: hasEnd ? end.date : '', end_time: hasEnd ? end.start_time : '' };
@@ -235,11 +236,14 @@ function activityRow(resource, record, ui, { timeLabel, canStart }) {
   const config = services.club;
   const id = resource.id;
   const detail = [timeLabel, resource.location, campusPointsLabel(resource.points),
-    `剩余 ${resource.remaining} / ${resource.capacity} 个名额`, campusActivityStatus(record)]
+    record?.state !== 'completed' && `剩余 ${resource.remaining} / ${resource.capacity} 个名额`, campusActivityStatus(record)]
     .filter(Boolean).join(' · ');
 
   const item = row(resource.name ?? resource.title, detail);
-  if (resource.description) item.append(node('p', resource.description));
+  const intro = node('div', undefined, 'campus-activity-intro');
+  intro.append(node('strong', '活动简介'), node('p', resource.description?.trim() || '主办方暂未提供活动简介。'));
+  item.append(intro);
+  if (record?.state === 'completed') return item;
   if (record) showOperation(item, record, config, ui, id);
   else if (canStart && resource.remaining > 0 && !resource.archived) {
     const submit = submitWithKey(ui, operationPath, `${config.start}成功。`);
@@ -976,7 +980,7 @@ const clubFields = [
   ['description', '社团介绍', 'textarea', 1000],
 ];
 const activityFields = [
-  ['name', '活动名称', 'text', 100], ['description', '活动介绍', 'textarea', 1000],
+  ['name', '活动名称', 'text', 100], ['description', '活动简介', 'textarea', 1000],
   ['location', '地点', 'text', 120], ['starts_at', '开始时间（北京时间）', 'datetime-local', 80],
   ['ends_at', '结束时间（北京时间）', 'datetime-local', 80],
   ['capacity', '报名名额', 'number', 10000],

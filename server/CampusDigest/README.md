@@ -10,4 +10,4 @@
 
 `/api/campus-desk/search` 对空格分隔的 `q` 关键词执行逐词匹配。可以用 `新生 报到` 这样的关键词组合。先按来源、日期等条件筛选，取最新的 64 条匹配记录，再优先展示标题命中的结果，同分时按发布时间倒序。公众号总成的列表仍按关注和发布时间排序。服务启动时为现有库补建来源与发布时间复合索引和公众号名录索引，正文、文章 ID 和内容版本可继续使用。
 
-缺少采集包时，若本机已有 `DataBase/CampusDigest/digest.sqlite3`，主管理器会用 MainAgent 的 Python 提供只读查询。公众号总成会提示实时采集暂停。全新部署没有缓存时，`start core` 会跳过校园日报。恢复采集包后，可重新启动主管理器并启动 `campus-digest`。
+缺少 Windows 采集包时，主管理器可使用 MainAgent 的 Python 启动内置采集模式。它沿用日报 SQLite 索引。可按需在本地创建 `server/CampusDigest/config/sources.json`，在 `web_sources` 数组中配置自己有权采集的公开页面，每项包含 `name` 和 `url`。内置采集器从同一站点提取文章链接。公众号采集需要管理员使用 Edge 扫码授权，会话保存在主管理器当前用户的私有状态目录。仅需查询时，可使用 `--cache-only` 打开现有索引。

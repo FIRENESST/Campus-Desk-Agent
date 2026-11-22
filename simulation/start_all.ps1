@@ -3,6 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "process_tree.ps1")
 $runDirectory = Join-Path $PSScriptRoot ".run"
 $pidFile = Join-Path $runDirectory "processes.json"
 $config = Join-Path $PSScriptRoot "mintagw.toml"
@@ -13,6 +14,8 @@ if (Test-Path $pidFile) {
 if (-not (Test-Path $MintaGw)) {
     throw "找不到 mintagw：$MintaGw。请先构建 MlNTA，或通过 -MintaGw 指定程序。"
 }
+
+Assert-SimulationPortsAvailable -Ports ((19000..19005) + (19101..19105))
 
 New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
 $started = [System.Collections.Generic.List[object]]::new()
@@ -33,36 +36,42 @@ function Start-OwnedProcess {
         -RedirectStandardOutput (Join-Path $runDirectory "$Name.out.log") `
         -RedirectStandardError (Join-Path $runDirectory "$Name.err.log") `
         -PassThru
-    $started.Add([pscustomobject]@{ name = $Name; pid = $process.Id })
-}
-
-function Stop-ProcessTree {
-    param([int]$TargetId)
-
-    foreach ($child in Get-CimInstance Win32_Process -Filter "ParentProcessId=$TargetId" -ErrorAction SilentlyContinue) {
-        Stop-ProcessTree -TargetId ([int]$child.ProcessId)
-    }
-    Stop-Process -Id $TargetId -Force -ErrorAction SilentlyContinue
+    $started.Add([pscustomobject]@{ name = $Name; pid = $process.Id; start_ticks = [string]$process.StartTime.ToUniversalTime().Ticks })
+    return $process
 }
 
 function Stop-OwnedProcesses {
-    foreach ($item in $started) {
-        Stop-ProcessTree -TargetId ([int]$item.pid)
+    for ($i = $started.Count - 1; $i -ge 0; $i--) {
+        Stop-RecordedSimulationProcess -Entry $started[$i]
     }
 }
 
 function Wait-HttpService {
-    param([string]$Name, [string]$Uri)
+    param([string]$Name, [uri]$Uri, [Diagnostics.Process]$Process)
 
-    foreach ($attempt in 1..80) {
-        try {
-            $response = Invoke-WebRequest -Uri $Uri -TimeoutSec 1 -UseBasicParsing
-            if ($response.StatusCode -eq 200) {
-                return
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(1)
+    try {
+        foreach ($attempt in 1..80) {
+            if ($Process.HasExited) { throw "$Name 启动进程已退出，请查看 .run\$Name.err.log。" }
+            try {
+                $response = $client.GetAsync($Uri).GetAwaiter().GetResult()
+                try {
+                    if ($response.StatusCode -eq 200 -and (Test-SimulationListener -Process $Process -Port $Uri.Port)) {
+                        return
+                    }
+                } finally {
+                    $response.Dispose()
+                }
+            } catch {
             }
-        } catch {
+            Start-Sleep -Milliseconds 250
         }
-        Start-Sleep -Milliseconds 250
+    } finally {
+        $client.Dispose()
     }
     throw "$Name 未能就绪：$Uri；请查看 .run\$Name.err.log。"
 }
@@ -79,20 +88,20 @@ try {
     foreach ($backend in $backends) {
         $directory = Join-Path $PSScriptRoot $backend.directory
         if ($backend.name -eq "club") {
-            Start-OwnedProcess -Name $backend.name -FilePath "node.exe" `
+            $process = Start-OwnedProcess -Name $backend.name -FilePath "node.exe" `
                 -Arguments @($backend.script) -WorkingDirectory $directory
         } else {
             $script = Join-Path $directory $backend.script
-            Start-OwnedProcess -Name $backend.name -FilePath "powershell.exe" `
+            $process = Start-OwnedProcess -Name $backend.name -FilePath "powershell.exe" `
                 -Arguments @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$script`"") `
                 -WorkingDirectory $directory
         }
-        Wait-HttpService -Name $backend.name -Uri $backend.url
+        Wait-HttpService -Name $backend.name -Uri $backend.url -Process $process
     }
 
-    Start-OwnedProcess -Name "mintagw" -FilePath (Resolve-Path $MintaGw).Path `
+    $process = Start-OwnedProcess -Name "mintagw" -FilePath (Resolve-Path $MintaGw).Path `
         -Arguments @("run", "--config", "`"$config`"") -WorkingDirectory $PSScriptRoot
-    Wait-HttpService -Name "mintagw" -Uri "http://127.0.0.1:19000/healthz"
+    Wait-HttpService -Name "mintagw" -Uri "http://127.0.0.1:19000/healthz" -Process $process
 
     $started | ConvertTo-Json | Set-Content -Path $pidFile -Encoding UTF8
     Write-Host "五个独立后端及 MINTA 网关已启动。"

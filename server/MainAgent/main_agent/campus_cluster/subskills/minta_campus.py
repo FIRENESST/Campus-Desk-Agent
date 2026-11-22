@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from ..action_plan import CampusActionPlan
-from ..library_catalog import LibraryCatalogQuery, ResourceId
+from ..library_catalog import LibraryCatalogQuery, ResourceId, loan_duration_reply
 from ..skills import ActionAccess, Skill, SkillAction, SkillInput
 
 
@@ -80,7 +80,8 @@ CAMPUS_STATUS = Skill(
     "minta_campus_status", "按当前登录账号查询教室、体育馆、社团活动、社团目录和图书馆。"
     "查书用 service=library 和 library.view=catalog，可按书名、作者、馆藏编号或分类筛选，结果带可借数和匿名进度。"
     "查看本人借阅、到期时间和已归还记录用 library.view=my_loans。"
-    "校园活动按 starts_at 和 ends_at 说明完整的北京时间时段。"
+    "核对本人教室或场馆预约是否已取消时，传对应 service，查看回执里的 my_operations。"
+    "校园活动的 description 是主办方发布的活动简介，用 starts_at 和 ends_at 说明完整的北京时间时段。"
     "查询体育馆某天的场地号、时段和余量时填写 gym.venue_id 和 gym.date。",
     CampusStatusInput, _unbound, read_only=True,
 )
@@ -117,6 +118,9 @@ CAMPUS_ACTION = Skill(
                 ("本人是社团登记人", "活动已归档"), arguments={"name": "活动名称"}),
     ),
 )
+
+
+ACTION_REGISTRATIONS = {action.id: action for action in CAMPUS_ACTION.actions}
 
 
 @dataclass(frozen=True)
@@ -161,6 +165,10 @@ COMMANDS = (
     ("提前归还", "close", "library"), ("归还", "close", "library"), ("还书", "close", "library"),
 )
 PREFIX = re.compile(r"^(?:(?:请(?:你)?|帮我|替我|给我|我要|我想(?:要)?|麻烦(?:你)?)\s*)+")
+QUOTED_BOOK = re.compile(r"《[^《》\r\n]{1,120}》")
+EXPLICIT_BOOK_LOAN = re.compile(
+    rf"(?:借阅|借书|借)\s*(?:一本|一册)?\s*(?P<title>{QUOTED_BOOK.pattern})[\s,。.;]*(?P<term>.+)",
+)
 UNSPECIFIED_CLASSROOM = re.compile(r"(?:(?:任意|随便)\s*)?(?:[一1]?\s*(?:个|间)\s*)?(?:空(?:闲)?\s*)?教室")
 CONTACT_PHONE = re.compile(r"((?:联系电话|电话号码|电话|手机号|手机)\s*[:=]?\s*)\+?\d[\d ()-]{5,}\d")
 CLASSROOM_PENDING = "classroom_details_pending"
@@ -183,6 +191,18 @@ NAME_REPLY = re.compile(r"[^\W\d_]+(?:[ .·'\-][^\W\d_]+)*")
 
 def name_key(value):
     return " ".join(unicodedata.normalize("NFKC", value).strip(" \t《》「」\"“”").split()).casefold()
+
+
+def explicit_book_loan(query: str) -> CampusActionPlan | None:
+    """Read a single quoted book and an explicit term from a complete borrowing command."""
+    text = PREFIX.sub("", unicodedata.normalize("NFKC", query).strip())
+    match = EXPLICIT_BOOK_LOAN.fullmatch(text)
+    if match is None or not name_key(match["title"]):
+        return None
+    duration = loan_duration_reply(match["term"])
+    if duration is None:
+        return None
+    return CampusActionPlan(action="library.start", target=match["title"], arguments={"duration_days": duration})
 
 
 def _split_fields(text, names, *, separator_required=True):

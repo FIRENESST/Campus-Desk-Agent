@@ -14,7 +14,7 @@ from .models import (
     ReviewContext,
     RuleCheck,
 )
-from .prompts import REVIEW_INSTRUCTIONS
+from .prompts import ACTION_INTENT_REVIEW, REVIEW_INSTRUCTIONS
 
 
 def context_payload(context: ReviewContext) -> dict[str, Any]:
@@ -115,7 +115,7 @@ def _array(value):
     return value
 
 
-def parse_review(text: str) -> Review:
+def parse_review(text: str, *, action_intent: bool = False) -> Review:
     if not isinstance(text, str) or len(text) > 100_000:
         raise InvalidReviewError("评审响应无效或超过长度上限")
     try:
@@ -124,7 +124,11 @@ def parse_review(text: str) -> Review:
         )
     except (ValueError, RecursionError) as exc:
         raise InvalidReviewError("评审响应不是合法 JSON") from exc
+    if action_intent and isinstance(payload, dict) and set(payload) == {"rule_checks"}:
+        payload.update(claims=[], issues=[])
     payload = _object(payload, ("rule_checks", "claims", "issues"))
+    if action_intent and payload["claims"]:
+        raise InvalidReviewError("办理提案须按规则核对用户意图和参数，把疑点写入 rule_checks，不能评为已完成的业务")
     checks = []
     for item in _array(payload["rule_checks"]):
         item = _object(item, ("rule_id", "status", "reason"))
@@ -172,15 +176,16 @@ class LLMReviewer:
         from .checks import review_findings
 
         payload = context_payload(context)
+        action_intent = context.purpose == "action_intent"
         for attempt in range(self.max_format_retries + 1):
             response = await complete_review_json(self.llm, [
-                Message("system", REVIEW_INSTRUCTIONS),
+                Message("system", ACTION_INTENT_REVIEW if action_intent else REVIEW_INSTRUCTIONS),
                 Message("user", bounded_json(payload, self.max_context_chars)),
             ])
             if not isinstance(response, Message) or response.role != "assistant" or response.tool_calls:
                 raise InvalidReviewError("评审器必须返回无工具调用的 assistant 消息")
             try:
-                review = parse_review(response.content)
+                review = parse_review(response.content, action_intent=action_intent)
                 findings = review_findings(context, review)
             except InvalidReviewError as exc:
                 if attempt == self.max_format_retries:

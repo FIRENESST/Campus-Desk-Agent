@@ -98,6 +98,13 @@ const schema = `
     UNIQUE (activity_id, participant_name)
   );
   CREATE INDEX IF NOT EXISTS registrations_participant_idx ON registrations(participant_name);
+  CREATE TABLE IF NOT EXISTS completed_activities (
+    id TEXT PRIMARY KEY, details TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS completed_activity_registrations (
+    id INTEGER PRIMARY KEY, activity_id TEXT NOT NULL REFERENCES completed_activities(id), participant_name TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS completed_participant_idx ON completed_activity_registrations(participant_name);
   CREATE TABLE IF NOT EXISTS club_changes (
     id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, club_id TEXT NOT NULL, activity_id TEXT,
     command TEXT NOT NULL, before_snapshot TEXT NOT NULL, after_version INTEGER NOT NULL,
@@ -111,13 +118,17 @@ const schema = `
   );
 `;
 
-const activityQuery = `SELECT a.*, a.starts_at AS startsAt, a.ends_at AS endsAt,c.review_status,c.audience,
+const activityQuery = `SELECT a.*, a.starts_at AS startsAt, a.ends_at AS endsAt,c.review_status,c.audience,c.name AS club_name,
   a.capacity - (SELECT count(*) FROM registrations r WHERE r.activity_id=a.id) AS remaining
   FROM activities a LEFT JOIN clubs c ON c.id=a.club_id`;
 const registrationQuery = `SELECT 'reg-'||id AS id,activity_id AS activityId,activity_name AS activityName,
   participant_name AS participantName,created_at AS createdAt FROM registrations`;
 
-export function createStore(activities = [], { database = ':memory:' } = {}) {
+// Legacy timestamps without an offset are Beijing local time.
+const endInstant = `julianday(CASE WHEN substr(ends_at,-1)='Z' OR substr(ends_at,-6,1) IN ('+','-')
+  THEN ends_at ELSE ends_at || '+08:00' END)`;
+
+export function createStore(activities = [], { database = ':memory:', now = Date.now } = {}) {
   const db = new DatabaseSync(database);
   db.exec(schema);
   function transaction(change) {
@@ -140,10 +151,23 @@ export function createStore(activities = [], { database = ':memory:' } = {}) {
     if (!columns.has('audience')) db.exec("ALTER TABLE clubs ADD COLUMN audience TEXT NOT NULL DEFAULT '{}'");
     const activityColumns = db.prepare('PRAGMA table_info(activities)').all();
     if (!activityColumns.some(column => column.name === 'ends_at')) db.exec('ALTER TABLE activities ADD COLUMN ends_at TEXT');
+    db.exec(`CREATE INDEX IF NOT EXISTS activities_end_idx ON activities(${endInstant}) WHERE archived=0`);
     const seed = db.prepare('INSERT OR IGNORE INTO activities(id,name,description,location,starts_at,ends_at,capacity) VALUES(?,?,?,?,?,?,?)');
-    for (const { id, name, description = '', location = '', startsAt, endsAt, capacity } of activities) {
+    const findDemo = db.prepare('SELECT starts_at, ends_at, description, version FROM activities WHERE id=? AND club_id IS NULL');
+    const backfill = db.prepare('UPDATE activities SET starts_at=?, ends_at=? WHERE id=? AND club_id IS NULL');
+    const backfillDescription = db.prepare('UPDATE activities SET description=? WHERE id=? AND club_id IS NULL');
+    for (const { id, name, description = '', previousDescription, location = '', startsAt, endsAt, capacity } of activities) {
+      if (wasPurged('activity', id)) continue;
       checkActivityRange(startsAt, endsAt);
       seed.run(id, name, description, location, startsAt, endsAt, capacity);
+      if (previousDescription !== undefined) {
+        const saved = findDemo.get(id);
+        if (saved) {
+          if (!hasActivityRange(saved)) backfill.run(startsAt, endsAt, id);
+          const currentDescription = saved.description?.trim();
+          if (saved.version === 1 && (!currentDescription || currentDescription === previousDescription)) backfillDescription.run(description, id);
+        }
+      }
     }
   });
 
@@ -216,6 +240,27 @@ export function createStore(activities = [], { database = ':memory:' } = {}) {
       points: activityPoints(id), version, archived: Boolean(archived) };
   }
 
+  const due = `WHERE a.archived=0 AND COALESCE(c.archived,0)=0 AND ${endInstant} <= julianday(?)`;
+  const hasDue = db.prepare(`SELECT 1 FROM activities a LEFT JOIN clubs c ON c.id=a.club_id ${due} LIMIT 1`);
+  function expireActivities() {
+    const cutoff = new Date(now()).toISOString();
+    if (!hasDue.get(cutoff)) return 0;
+    return transaction(() => {
+      const rows = db.prepare(`${activityQuery} ${due}`).all(cutoff);
+      const save = db.prepare('INSERT INTO completed_activities(id,details) VALUES(?,?)');
+      const receipts = db.prepare(`INSERT INTO completed_activity_registrations(id,activity_id,participant_name)
+        SELECT id,activity_id,participant_name FROM registrations WHERE activity_id=?`);
+      for (const row of rows) {
+        if (row.remaining < row.capacity) {
+          save.run(row.id, JSON.stringify(activityView(row)));
+          receipts.run(row.id);
+        }
+      }
+      if (rows.length) deleteArchives([], rows.map(row => row.id));
+      return rows.length;
+    });
+  }
+
   function clubView(row, owner, viewer) {
     const canManage = row.owner_id === owner;
     const activities = db.prepare(`${activityQuery} WHERE a.club_id=? AND (?=1 OR a.archived=0) ORDER BY a.rowid`)
@@ -239,13 +284,59 @@ export function createStore(activities = [], { database = ':memory:' } = {}) {
     const start = requiredText(data.starts_at, '开始时间');
     const end = requiredText(data.ends_at, '结束时间');
     checkActivityRange(start, end);
+    if (activityTimestamp(end, '结束时间') <= now()) throw new ClubError('INVALID_ARGUMENT', '活动结束时间须晚于当前时间');
     return [requiredText(data.name, 'name'), requiredText(data.description, 'description'),
       requiredText(data.location, 'location'), start, end, data.capacity];
   }
 
+  function updateActivity(row, data) {
+    checkVersion(row, data.version, Boolean(row.archived));
+    const fields = activityFields(data);
+    if (data.capacity < row.capacity - row.remaining) throw new ClubError('CONFLICT', '容量不能小于已报名人数');
+    db.prepare('UPDATE activities SET name=?,description=?,location=?,starts_at=?,ends_at=?,capacity=?,version=version+1 WHERE id=?')
+      .run(...fields, row.id);
+  }
+
+  expireActivities();
   return {
     close: () => db.close(),
+    expireActivities,
+    adminActivities(offset) {
+      expireActivities();
+      const rows = db.prepare(`${activityQuery} WHERE a.archived=0 AND COALESCE(c.archived,0)=0
+        ORDER BY julianday(CASE WHEN substr(starts_at,-1)='Z' OR substr(starts_at,-6,1) IN ('+','-')
+          THEN starts_at ELSE starts_at || '+08:00' END),a.id LIMIT 41 OFFSET ?`).all(offset);
+      return { items: rows.slice(0, 40).map(row => ({ ...activityView(row), club_name: row.club_name })),
+        next_offset: rows.length > 40 ? offset + 40 : null };
+    },
+    adminChangeActivity(id, data) {
+      expireActivities();
+      return transaction(() => {
+        const row = db.prepare(`${activityQuery} WHERE a.id=?`).get(id);
+        if (data.action === 'create') {
+          const fields = activityFields(data);
+          if (wasPurged('activity', id) || row && (row.club_id || row.archived ||
+              [row.name, row.description, row.location, row.starts_at, row.ends_at, row.capacity].some((v, i) => v !== fields[i]))) {
+            throw new ClubError('CONFLICT', '活动标识已使用，请刷新活动列表');
+          }
+          if (!row) db.prepare('INSERT INTO activities(id,name,description,location,starts_at,ends_at,capacity) VALUES(?,?,?,?,?,?,?)')
+            .run(id, ...fields);
+        } else {
+          if (!row) throw new ClubError('NOT_FOUND', '活动已结束或已被移除');
+          if (row.archived || row.club_id && getClub(row.club_id)?.archived) throw new ClubError('CONFLICT', '活动已归档');
+          if (data.action === 'delete') {
+            checkVersion(row, data.version);
+            deleteArchives([], [id]);
+            return { id, deleted: true };
+          }
+          if (data.action !== 'update') throw new ClubError('INVALID_ARGUMENT', '活动操作无效');
+          updateActivity(row, data);
+        }
+        return { activity: activityView(db.prepare(`${activityQuery} WHERE a.id=?`).get(id)) };
+      });
+    },
     listActivities(viewer) {
+      expireActivities();
       return db.prepare(`${activityQuery} WHERE a.archived=0 AND COALESCE(c.archived,0)=0
         AND (a.club_id IS NULL OR c.review_status='approved') ORDER BY a.rowid`).all()
         .filter(row => hasActivityRange(row) && (!row.club_id || visibleTo(row.audience, viewer)))
@@ -262,10 +353,20 @@ export function createStore(activities = [], { database = ':memory:' } = {}) {
     },
 
     registrationsFor(participants) {
-      return db.prepare(`SELECT 'reg-'||r.id AS id, r.activity_id, a.name AS activity_name,
+      expireActivities();
+      const keys = JSON.stringify(participants);
+      const current = db.prepare(`SELECT 'reg-'||r.id AS id, r.activity_id, a.name AS activity_name,
         r.participant_name, a.starts_at FROM registrations r JOIN activities a ON a.id=r.activity_id
         WHERE r.participant_name IN (SELECT value FROM json_each(?))`)
-        .all(JSON.stringify(participants)).map(row => ({ ...row, points: activityPoints(row.activity_id) }));
+        .all(keys).map(row => ({ ...row, points: activityPoints(row.activity_id) }));
+      const completed = db.prepare(`SELECT 'reg-'||r.id AS id,r.participant_name,r.activity_id,a.details
+        FROM completed_activity_registrations r JOIN completed_activities a ON a.id=r.activity_id
+        WHERE r.participant_name IN (SELECT value FROM json_each(?))`).all(keys);
+      return current.concat(completed.map(({ details, ...receipt }) => {
+        const activity = JSON.parse(details);
+        return { ...receipt, activity_name: activity.name, starts_at: activity.starts_at, points: activity.points,
+          completed_activity: activity };
+      }));
     },
 
     registerActivity({ activityId, participantName, viewer } = {}) {
@@ -278,11 +379,12 @@ export function createStore(activities = [], { database = ':memory:' } = {}) {
           throw new ClubError('NOT_FOUND', '活动不存在或未向当前身份开放');
         }
         if (!hasActivityRange(activity)) throw new ClubError('CONFLICT', '活动的起止时间尚未确认，暂不能报名');
+        if (activityTimestamp(activity.ends_at, '结束时间') <= now()) throw new ClubError('CONFLICT', '活动已结束，报名已关闭');
         if (db.prepare('SELECT 1 FROM registrations WHERE activity_id=? AND participant_name=?').get(validActivityId, validParticipantName)) {
           throw new ClubError('CONFLICT', `${validParticipantName} 已报名该活动`);
         }
         if (activity.remaining <= 0) throw new ClubError('CAPACITY_FULL', `活动「${activity.name}」名额已满`);
-        const createdAt = new Date().toISOString();
+        const createdAt = new Date(now()).toISOString();
         const { lastInsertRowid } = db.prepare('INSERT INTO registrations(activity_id,activity_name,participant_name,created_at) VALUES(?,?,?,?)')
           .run(activity.id, activity.name, validParticipantName, createdAt);
         return { id: `reg-${lastInsertRowid}`, activityId: activity.id, activityName: activity.name, participantName: validParticipantName, createdAt };
@@ -437,11 +539,7 @@ export function createStore(activities = [], { database = ':memory:' } = {}) {
             } else {
               if (!activity) throw new ClubError('NOT_FOUND', '活动不存在');
               if (action === 'update_activity') {
-                checkVersion(activity, version, Boolean(activity.archived));
-                const fields = activityFields(data);
-                if (data.capacity < activity.capacity - activity.remaining) throw new ClubError('CONFLICT', '容量不能小于已报名人数');
-                db.prepare('UPDATE activities SET name=?,description=?,location=?,starts_at=?,ends_at=?,capacity=?,version=version+1 WHERE id=?')
-                  .run(...fields, activity.id);
+                updateActivity(activity, data);
               } else {
                 setArchived('activities', activity, version, action === 'archive_activity');
               }

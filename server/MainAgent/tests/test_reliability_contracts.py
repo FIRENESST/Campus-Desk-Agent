@@ -86,6 +86,22 @@ class ContractTests(unittest.TestCase):
 
 
 class ReviewerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proposal_review_retries_a_completion_claim_and_preserves_unknown(self):
+        rule = Rule("campus.action_plan", "核对本轮委托和所选时段")
+        context = ReviewContext((), (rule,), (), "取消预约", purpose="action_intent")
+        mistaken = Review((RuleCheck(rule.id, "pass", "已同意"),), (Claim("取消预约", "action", "supported"),))
+        verdict = {"rule_checks": [{"rule_id": rule.id, "status": "unknown", "reason": "预约时段不明确"}]}
+        responses = iter((asdict(mistaken), verdict))
+
+        class Model:
+            async def complete(self, messages, tools):
+                return Message("assistant", json.dumps(next(responses)))
+
+        outcome = await LLMReviewer(Model()).review(context)
+        self.assertEqual([finding.code for finding in review_findings(context, outcome)], ["rule_not_satisfied"])
+        with self.assertRaises(InvalidReviewError):
+            parse_review(json.dumps(verdict))
+
     async def test_reviewer_must_not_return_tool_calls_or_invalid_role(self):
         class FakeLLM:
             async def complete(self, messages, tools):

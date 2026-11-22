@@ -64,10 +64,18 @@ class OnlineAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["x-campus-rumor-actor"], "campus-desk:" + USER_ID)
             self.assertNotIn("cookie", request.headers)
             self.assertNotIn("authorization", request.headers)
-            if request.url.path == "/admin":
+            account_links = {
+                "/admin": '<a class="svc" href="/logout">退出</a>',
+                "/posts/7": "<a href='/login' class='svc'>切换账号</a>",
+                "/reports": "",
+            }
+            if request.url.path in account_links:
                 nonce = request.headers["x-campus-rumor-nonce"]
                 return httpx2.Response(200, headers={"content-type": "text/html; charset=utf-8", "set-cookie": "legacy=unsafe"},
-                                       text=f'<script nonce="{nonce}" src="/static/site.js"></script><a href="/posts">Posts</a>')
+                                       text=('<body><header><nav><a href="/admin">管理端</a>'
+                                             f'<a href="/posts">帖子</a></nav>{account_links[request.url.path]}</header>'
+                                             '<main id="content"><h2>内容</h2></main>'
+                                             f'<script nonce="{nonce}" src="/static/site.js"></script></body>'))
             self.assertEqual((request.method, request.url.path, request.headers.get("x-campus-request")),
                              ("POST", "/api/tips/1/status", "1"))
             return httpx2.Response(200, json={"ok": True})
@@ -78,6 +86,7 @@ class OnlineAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("authorization", request.headers)
             return httpx2.Response(202 if request.method == "POST" else 200, json={
                 "session": "needs_login", "phase": "waiting_scan",
+                **getattr(self, "digest_status", {}),
                 "qr_png_base64": base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode(),
                 "confirm_url": "https://example.test/private", "log": ["hidden"],
             })
@@ -94,12 +103,18 @@ class OnlineAdminTests(unittest.IsolatedAsyncioTestCase):
         path = "/admin/rumor"
         self.assertEqual((await self.client.get(path + "/admin")).status_code, 401)
         self.assertEqual((await self.login()).status_code, 200)
-        page = await self.client.get(path + "/admin")
-        self.assertEqual(page.status_code, 200)
-        self.assertIn('href="/admin/rumor/posts"', page.text)
-        self.assertIn('src="/admin/rumor/static/site.js"', page.text)
-        self.assertNotIn("set-cookie", page.headers)
-        self.assertRegex(page.headers["content-security-policy"], r"'nonce-[A-Za-z0-9_-]{24}'")
+        for tail in ("/admin", "/posts/7", "/reports"):
+            with self.subTest(tail=tail):
+                page = await self.client.get(path + tail)
+                self.assertEqual(page.status_code, 200)
+                self.assertEqual(page.text.count('href="/admin#rumor"'), 1)
+                self.assertIn('返回校园助手管理台', page.text)
+                self.assertIn('href="/admin/rumor/admin"', page.text)
+                self.assertIn('href="/admin/rumor/posts"', page.text)
+                self.assertIn('src="/admin/rumor/static/site.js"', page.text)
+                self.assertNotRegex(page.text, r'/admin/rumor/(login|logout)')
+                self.assertNotIn("set-cookie", page.headers)
+                self.assertRegex(page.headers["content-security-policy"], r"'nonce-[A-Za-z0-9_-]{24}'")
         self.assertEqual((await self.client.get(path + "/internal/campus-desk/rumors")).status_code, 404)
         self.assertEqual((await self.client.get(path + "/admin", headers={"Authorization": "Bearer ac_guest"})).status_code, 401)
         review = path + "/api/tips/1/status"
@@ -126,6 +141,15 @@ class OnlineAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(polled.json(), {"session": "needs_login", "phase": "waiting_scan"})
             scan = await self.client.get(path + "/login", headers=csrf)
             self.assertEqual(set(scan.json()), {"session", "phase", "qr_png_base64"})
+            signal = {"state": "suspected", "signal": "service_retry", "operation": "articles",
+                      "observed_at": 100, "retry_at": 700}
+            cadence = {"collection_interval_seconds": 60, "collection_accounts_per_round": 2, "collection_request_gap_seconds": 5}
+            self.digest_status = {**cadence, "rate_limit": {**signal, "raw_response": "private"}}
+            status = (await self.client.get(path, headers=csrf)).json()
+            self.assertEqual({key: status[key] for key in cadence}, cadence)
+            self.assertEqual(status["rate_limit"], signal)
+            self.digest_status = {"rate_limit": {**signal, "operation": "unknown"}}
+            self.assertNotIn("rate_limit", (await self.client.get(path, headers=csrf)).json())
         events = [event for event in self.store.audit() if event["target"].startswith(path)]
         self.assertEqual([(event["action"], event["outcome"]) for event in events], [("POST", "accepted")])
 
@@ -282,6 +306,21 @@ class OnlineAdminTests(unittest.IsolatedAsyncioTestCase):
         service, action, arguments = self.workers.calls[-1]
         self.assertEqual((service, action, arguments["actor"], arguments["id"], arguments["payload"]),
                          ("postgres_worker", "club_archive", "web:" + USER_ID, USER_ID, payload))
+
+    async def test_campus_activity_editor_requires_elevated_session_and_write_csrf(self):
+        path = "/admin/api/campus/clubs/activities"
+        self.assertEqual((await self.client.get(path)).status_code, 401)
+        login = await self.login()
+        headers = {"X-Campus-Admin-CSRF": login.json()["csrf"]}
+        self.assertEqual((await self.client.get(path + "?offset=40", headers=headers)).status_code, 200)
+        self.assertEqual(self.workers.calls[-1][1], "activity_list")
+        self.assertEqual(self.workers.calls[-1][2]["offset"], 40)
+        path += "/campus-editing"
+        command = {"action": "delete", "version": 2}
+        self.assertEqual((await self.client.patch(path, json=command)).status_code, 403)
+        self.assertEqual((await self.client.patch(path, headers=headers, json=command)).status_code, 200)
+        self.assertEqual(self.workers.calls[-1][1], "activity_change")
+        self.assertEqual(self.workers.calls[-1][2]["id"], "campus-editing")
 
     async def test_uuid_revocation_and_idle_expiry_end_elevated_sessions(self):
         login = await self.login()

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -25,6 +26,10 @@ INTERFACE_CALLERS = ("main-agent", "main-worker", "unified-interface")
 PUBLISHED_SSO_SERVICES = ("cas-server", "main-agent", "main-worker")
 PUBLICATION_SERVICES = {"website": LAN_SERVICES, "frp": FRP_SERVICES}
 PROCESS_ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.TimeoutExpired)
+_BIND_CONFLICT = re.compile(
+    r"\[(?:Errno|WinError) 10048\] error while attempting to bind on address \('[^'\r\n]+', (\d{1,5})\)",
+    re.IGNORECASE,
+)
 
 
 class Supervisor:
@@ -60,6 +65,25 @@ class Supervisor:
     def log_path(self, name: str):
         self._service(name)
         return self.logs / f"{name}.log"
+
+    def _startup_hint(self, name, log_start):
+        path = self.log_path(name)
+        try:
+            with path.open("rb") as log:
+                end = log.seek(0, os.SEEK_END)
+                log.seek(max(log_start, end - 16_384))
+                output = log.read(16_384).decode("utf-8", errors="replace")
+        except OSError:
+            output = ""
+        reason = ""
+        if match := _BIND_CONFLICT.search(output):
+            reason = f"端口 {match.group(1)} 已被占用，请检查是否已有实例在运行。"
+        elif name == "campus-rumor" and any(
+            "filelock._error.Timeout:" in line and ".instance.lock' could not be acquired" in line
+            for line in output.splitlines()
+        ):
+            reason = "另一份谣言服务正在使用同一数据目录，请先关闭该实例。"
+        return f"{reason}日志见 {path}"
 
     def _service(self, name):
         if name not in self.services:
@@ -316,7 +340,7 @@ class Supervisor:
     def _wait_ready(self, spec, job):
         if spec.postgres_data is not None and job.wait_root(50) not in {0, None}:
             self._job(spec.name)
-            raise RuntimeError(f"{spec.name} 启动失败，请查看日志")
+            raise RuntimeError(f"{spec.name} 启动失败。日志见 {self.log_path(spec.name)}")
         deadline = time.monotonic() + 30
         while True:
             status, _ = self._status(spec.name, self.ready_services())
@@ -325,9 +349,10 @@ class Supervisor:
             if status == "exited":
                 if not spec.listener and self._exits[spec.name] == 0:
                     return "completed"
-                raise RuntimeError(f"{spec.name} 已退出，退出码 {self._exits[spec.name]}，请查看日志")
+                hint = self._startup_hint(spec.name, job.log_start)
+                raise RuntimeError(f"{spec.name} 已退出，退出码 {self._exits[spec.name]}。{hint}")
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"{spec.name} 尚未就绪，请查看日志或在本机终端停止")
+                raise RuntimeError(f"{spec.name} 尚未就绪。日志见 {self.log_path(spec.name)}")
             time.sleep(0.1)
 
     def _depends_on(self, service, name):

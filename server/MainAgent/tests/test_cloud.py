@@ -106,6 +106,70 @@ class CloudPostgresTestCase(unittest.IsolatedAsyncioTestCase):
                                       headers={**headers, "Idempotency-Key": key or str(uuid4())})
 
 
+class DemoLoginTests(CloudPostgresTestCase):
+    def configure_settings(self, settings):
+        return replace(settings, require_campus_profile=True)
+
+    async def test_demo_sessions_are_private_and_require_no_campus_identity(self):
+        path = "/v1/auth/demo"
+        invalid = await self.client.post(path, json={"email": "alice@gmail.com"})
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+
+        async def sign_in():
+            response = await self.client.post(path, json={})
+            self.assertEqual(response.status_code, 200, response.text)
+            tokens = response.json()
+            headers = {"Authorization": "Bearer " + tokens["access_token"]}
+            self.assertNotIn("remember_token", tokens)
+            profile = (await self.client.get("/v1/me", headers=headers)).json()
+            self.assertTrue(profile["is_demo"])
+            self.assertIsNone(profile["email"])
+            self.assertIsNone(profile["verified_at"])
+            self.assertEqual((profile["role"], profile["campus_status"]), ("student", "ready"))
+            return headers, tokens, profile
+
+        first, tokens, profile = await sign_in()
+        second, _, other = await sign_in()
+        self.assertNotEqual(profile["id"], other["id"])
+        self.assertEqual(self.mailer.messages, [])
+        access = await self.client.get("/v1/auth/access", headers=first)
+        self.assertEqual((access.status_code, access.headers["X-Campus-Account-Type"]), (204, "demo"))
+
+        instances = (await self.client.get("/v1/instances", headers=first)).json()["items"]
+        self.assertTrue(instances[0]["is_default"])
+        chats = f"/v1/instances/{instances[0]['id']}/conversations"
+        created = await self.client.post(chats, headers=first, json={})
+        self.assertEqual(created.status_code, 201, created.text)
+        submitted = await self.submit(first, created.json(), "演示里你好")
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        await self.worker.process(await self.store.claim())
+        run = f"/v1/runs/{submitted.json()['id']}"
+        self.assertEqual((await self.client.get(run, headers=first)).json()["result_status"], "completed")
+        self.assertEqual((await self.client.get(run, headers=second)).status_code, 404)
+
+        operation = await self.client.post("/v1/minta/operations",
+                                           headers={**first, "Idempotency-Key": str(uuid4())},
+                                           json={"service": "library", "resource_id": "b-006", "duration_days": 14})
+        self.assertEqual((operation.status_code, operation.json()["error"]["code"]), (403, "demo_read_only"))
+        profile_write = await self.client.put("/v1/profile", headers=first, json={})
+        self.assertEqual((profile_write.status_code, profile_write.json()["error"]["code"]), (403, "demo_read_only"))
+
+        rotated = await self.client.post("/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+        self.assertEqual(rotated.status_code, 200, rotated.text)
+        first = {"Authorization": "Bearer " + rotated.json()["access_token"]}
+        self.assertEqual((await self.client.get("/v1/me", headers=first)).json()["id"], profile["id"])
+        self.assertEqual((await self.client.post("/v1/auth/logout", headers=first)).status_code, 204)
+        self.assertEqual((await self.client.get("/v1/me", headers=first)).status_code, 401)
+        self.assertEqual((await self.client.get("/v1/me", headers=second)).status_code, 200)
+
+        disabled = replace(self.config, demo_login_enabled=False)
+        with patch.object(self.app.state, "config", disabled), patch.object(self.app.state.auth, "settings", disabled):
+            providers = (await self.client.get("/v1/auth/providers")).json()["providers"]
+            self.assertNotIn("demo", {item["id"] for item in providers})
+            self.assertEqual((await self.client.post(path, json={})).status_code, 404)
+            self.assertEqual((await self.client.get("/v1/me", headers=second)).status_code, 401)
+
+
 class CloudIntegrationTests(CloudPostgresTestCase):
     async def test_wechat_following_is_persisted_per_account(self):
         endpoint = "/v1/campus-digest/wechat/following"
@@ -150,7 +214,7 @@ class CloudIntegrationTests(CloudPostgresTestCase):
 
     async def test_sso_is_explicitly_disabled_until_configured(self):
         result = (await self.client.get("/v1/auth/providers")).json()
-        self.assertEqual([item["type"] for item in result["providers"]], ["password"])
+        self.assertEqual([item["type"] for item in result["providers"]], ["password", "demo"])
         response = await self.client.post("/v1/auth/sso/campus/start", json={"code_challenge": "x"*43})
         self.assertEqual((response.status_code, response.json()["error"]["code"]), (503, "sso_not_configured"))
 
@@ -592,7 +656,7 @@ class CloudIntegrationTests(CloudPostgresTestCase):
                 "009_campus_profiles.sql", "010_campus_access_rules.sql", "011_campus_photos.sql",
                 "012_library_loan_periods.sql", "013_campus_photo_moderation.sql", "014_gym_slots.sql",
                 "015_calendar_subscriptions.sql", "016_microsoft_todo.sql", "017_personal_schedule.sql",
-                "018_wechat_following.sql",
+                "018_wechat_following.sql", "019_demo_accounts.sql",
             ])
             self.assertEqual(await asyncio.to_thread(migrate, dsn), [])
             with psycopg.connect(dsn) as connection:

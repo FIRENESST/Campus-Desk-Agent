@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from typing import Protocol
 
 from ..core import LLMClient, Message
@@ -12,6 +12,8 @@ from ..reliability.models import Evidence
 from .action_plan import CAMPUS_TIME_ZONE, CampusActionPlan
 from .contracts import AgentId, AgentProfile, ClusterConfig, ClusterRequest, InvalidRoutePlan, QuestionPart, RoutePlan, WorkStep
 from .continuity import CONVERSATION_CONTINUITY, MAX_RESOLVED_QUERY_CHARS
+from .gym_booking import ground_gym_updates, relative_date_reply
+from .library_catalog import loan_duration_reply, loan_duration_update
 from .routing_feedback import RoutingFeedback
 from .subskills.campus_timetable import CAMPUS_TIMETABLE, CampusTimetableInput
 
@@ -62,12 +64,24 @@ CAMPUS_PLAN_RULES = (
     "用户提供的 suggested_targets 仅供参考。"
 )
 TIMETABLE_PLAN_RULES = (
-    "询问哪间教室空闲、指定日期的场地余量、活动几点开始和结束、本人课表、已报名活动、个人日程或还书到期，"
-    '属于实时校务查询。单项时段查询输出 {"timetable_query":{"service":"类别"}} 并填写必要筛选条件。'
+    "recent_reads.lookups 是最近查过的真实时段表条件，按从 1 开始的顺序编号。"
+    "recent_reads.displayed 中每张表的 rows 是实际显示的行，顺序与页面一致。"
+    "用户说第二项、那个时间或那本书时，据此补上名称、编号或日期，按上轮目标继续查。"
+    '用户只更改日期、对象、时段、排序页码或筛选条件时，输出 {"continue_timetable":{"index":1,"changes":{"page":2}}}。'
+    "changes 只给新条件，null 清除该筛选。补填办理用 continue_campus_action。新话题按新请求路由。"
+    "同一场馆要查看多个场地时，填写 court_ids 数组。只有明确要办理或在补填预约草稿时才准备预约。"
+    "询问哪间教室空闲、指定日期的场地余量、校园活动简介和时段、本人课表、已报名活动、个人日程或还书到期，"
+    '属于实时校务查询。单项查询输出 {"timetable_query":{"service":"类别"}} 并填写必要筛选条件。'
     "类别只能是 classroom（教室）、gym（体育场馆）、activity（可见校园活动）、schedule（本人上课或任教）、"
     "personal（本人综合日程）、library（匿名馆藏借期）、my_loans（本人借期）。"
     "target 填名称或编号，问有哪些时省略。date、end_date 是北京时间日期 YYYY-MM-DD，含结束当天，"
     "相对日期以 campus_today 为准，默认今天；未来一周和其他日期范围须写明起止日期。"
+    "问校园活动做什么、有哪些环节、简介、地点或时间时，用 activity 查询同一活动，可按名称、编号或简介关键词填写 target。"
+    '例如「校友交流会是做什么的」输出 {"timetable_query":{"service":"activity","target":"校友交流会"}}。'
+    "按内容找活动时，多个关键词用空格分隔，例如「录音 降噪」，无需把整句问话放进 target。"
+    "用户未限定日期时按名称或关键词查活动可省略日期；问所有已登记活动且没有时间限制时填 all_dates=true。"
+    "问今天或接下来一段时间有哪些活动时填写对应日期范围。"
+    "「这个活动是做什么的」等追问要从当前会话确定活动名称。活动内容、地点和时间可以用同一次查询回答。"
     "已知钟点时填写 start_time、end_time（HH:MM），可用 24:00 表示当日结束。"
     "只问教室或场馆有空填 available_only=true；明确只接受某段完整空闲时，min_minutes 填该时段的分钟数；"
     "明确人数要求时填教室 min_capacity。按需用 page 查询后续结果。"
@@ -93,10 +107,15 @@ CAMPUS_ACTION_PLAN_RULES = (
     '有 campus_action_draft 且用户正在回答刚才的问题、补充或改正同一事项时，输出 '
     '{"continue_campus_action":{"target":"本轮给出的新对象","arguments":{}}}。'
     "只提供本轮新增或更正的字段，已有值由服务端保留，未改对象时省略 target。新事项和查询按当前请求路由。"
+    "直接回答上一条缺项提示时，一个书名、活动名称、天数或场地号也可以是有效补充。"
+    "上一条明确请用户提供名称或编号时，将用户单独回复的短名称按原文写入 target，让服务查目录。"
+    "campus_action_draft_interrupted 为真时，需要用户明确接续原事项，才能把本轮内容填回草稿。"
+    "对象和字段没填齐时仍输出结构化计划，服务端会保留资料并询问缺项。"
     "对象和参数取自用户消息。只有本轮明确指代前文的同一事项时，才复用最近几轮中用户给出的值。"
     "教室预约把明确的开始和结束时间按北京时间规范为 starts_at、ends_at（YYYY-MM-DDTHH:MM），"
     "相对日期以 campus_today 为准。缺少时间时省略相应的键。取消时可用预约编号或注明原开始时间。"
-    "借书时如有借期，duration_days 写用户原文中的天数，例如「五天」。没有指定借期就省略这个参数。"
+    "借书时如有借期，duration_days 写用户原词，例如「五天」「两周」。没有指定借期就省略这个参数。"
+    "用户先说借哪本书，后一句再说借多久，仍是同一笔借阅，合成一个办理计划。"
     "体育馆预约请把场馆名称或编号放在 target，把用户明确选择的日期、开始时间、场地号规范为 date（YYYY-MM-DD）、"
     "start_time、end_time（24 小时 HH:MM）、court_id（场地号码，如 2）；相对日期以载荷中的 campus_today 为准。"
     "recent_gym_slots 是前文实际展示过的场馆时段。用户明确从中选择时，沿用所选行的场馆和日期，target 使用 venue_id。"
@@ -106,6 +125,8 @@ CAMPUS_ACTION_PLAN_RULES = (
     "用户明确给出的新条件优先。"
     "已发起体育馆预约时，即使只知道部分资料也输出 gym.start 结构化计划，缺少场馆时 target 用空字符串。"
     "可从同一预约的上下文补齐，缺什么就省略什么。用户只补充场地号等信息时继续该预约。"
+    "已有体育馆预约草稿时，「明天吧」只补充日期，输出 continue_campus_action。"
+    "体育馆预约使用当前登录账号。用户随口附上的老师姓名或电话不属于场馆参数，仍保留同一句中明确补充的预约资料。"
     "取消体育馆预约可用预约记录 ID；使用场馆名称时可以补充同样的日期、开始时间和场地号。"
     "发布社团活动需明确开始和结束时间。用户给出的时段不完整时，只询问缺失的时间。"
     "历史委托、历史确认和助手举例都不能授权本轮办理。教室联系人只提取本轮资料。"
@@ -269,7 +290,10 @@ class LLMRouter:
         allow_direct: bool = False, direct_context: str = "",
         capabilities: Callable[[tuple[AgentProfile, ...]], Awaitable[list[dict]]] | None = None,
         allow_action_plans: bool = False, gym_slots: tuple[dict[str, str], ...] = (),
+        read_context: dict | None = None,
         action_draft: CampusActionPlan | None = None,
+        action_draft_interrupted: bool = False,
+        action_draft_collecting: bool = False,
     ):
         self.llm = llm
         self.feedback = feedback
@@ -278,16 +302,39 @@ class LLMRouter:
         self.capabilities = capabilities
         self.allow_action_plans = allow_action_plans
         self.gym_slots = gym_slots
+        self.read_context = read_context or {}
         self.action_draft = action_draft
+        self.action_draft_interrupted = action_draft_interrupted
+        self.action_draft_collecting = action_draft_collecting
 
     async def route(self, request: ClusterRequest, catalog: tuple[AgentProfile, ...]) -> RoutePlan:
         if request.targets and not self.allow_direct:
             return await ExplicitRouter().route(request, catalog)
         can_guide_services = self.allow_action_plans and self.capabilities is not None
+        draft = self.action_draft
+        page_turn = {"下一页": 1, "上一页": -1}.get(request.query.strip().rstrip("。！!"))
+        reads = self.read_context.get("lookups", ())
+        if page_turn and can_guide_services and len(reads) == 1 and request.targets in ((), (AgentId.CAMPUS_SERVICES,)):
+            capabilities = await self.capabilities(catalog)
+            if not any(skill["name"] == CAMPUS_TIMETABLE.name and skill["enabled"] and skill["read_only"]
+                       for role in capabilities if role["id"] == AgentId.CAMPUS_SERVICES.value for skill in role["skills"]):
+                return RoutePlan(clarification="现在无法读取刚才的时段表，暂时不能翻页。")
+            next_page = max(1, min(10000, reads[0].get("page", 1) + page_turn))
+            return RoutePlan(timetable_query=CampusTimetableInput.continue_lookup(reads, {"changes": {"page": next_page}}))
+        if can_guide_services and draft is not None and not self.action_draft_interrupted:
+            if draft.action == "library.start" and (duration := loan_duration_reply(request.query)):
+                return RoutePlan(campus_action=CampusActionPlan(
+                    action=draft.action, target=draft.target, arguments={**draft.arguments, "duration_days": duration},
+                ))
+            if draft.action == "gym.start" and (day := relative_date_reply(request.query, datetime.now(CAMPUS_TIME_ZONE).date())):
+                return RoutePlan(campus_action=CampusActionPlan(
+                    action=draft.action, target=draft.target, arguments={**draft.arguments, "date": day},
+                ))
         priority = priority_campus_role(request.query) if self.allow_direct else None
         priority_available = priority is not None and any(profile.id == priority for profile in catalog)
         payload = self._payload(request)
         resolved_query = None
+        continuing_read = False
         campus_only = self.allow_direct and (request.campus_required or priority is not None)
         if self.allow_direct:
             decision = await self._scope(payload)
@@ -299,6 +346,12 @@ class LLMRouter:
                 return RoutePlan(direct=True, general=not request.campus_required)
             candidate = decision.pop("resolved_query", None)
             resolved = candidate.strip() if isinstance(candidate, str) else ""
+            if (decision == {"follow_up": True} and 0 < len(resolved) <= MAX_RESOLVED_QUERY_CHARS
+                    and any(msg["role"] == "assistant" for msg in payload["history"])
+                    and (self.read_context.get("roles") or self.read_context.get("lookups"))):
+                continuing_read = True
+                payload["read_follow_up"] = True
+                decision = {"campus": True}
             if (0 < len(resolved) <= MAX_RESOLVED_QUERY_CHARS and any(item["role"] == "user" for item in payload["history"])
                     and any(decision == {kind: True} and decision[kind] is True
                             for kind in ("campus", "verify_change", "policy_lookup", "wechat_lookup", "official_lookup"))):
@@ -317,12 +370,20 @@ class LLMRouter:
             ):
                 return replace(specialized, resolved_query=resolved_query) if resolved_query else specialized
             if not campus_only and set(decision) == {"general"} and decision["general"] is True:
-                return RoutePlan(direct=True, general=True)
+                if not (self.action_draft_collecting and not self.action_draft_interrupted):
+                    return RoutePlan(direct=True, general=True)
 
         if resolved_query:
             payload["resolved_query"] = resolved_query
             campus_only = True
         plan = await self._plan(request, catalog, payload, campus_only=campus_only)
+        if continuing_read and (plan.direct or plan.campus_action or any(part.plan.campus_action for part in plan.parts)):
+            previous = self.read_context.get("roles") or ([AgentId.CAMPUS_SERVICES.value] if self.read_context.get("lookups") else [])
+            roles = [p.id for p in catalog if p.id.value in previous]
+            if roles:
+                plan = RoutePlan(steps=tuple(WorkStep(role.value, role) for role in roles))
+            else:
+                plan = RoutePlan(direct=True)
         if (resolved_query is not None and not plan.parts and plan.campus_action is None
                 and not plan.general and plan.clarification is None):
             return replace(plan, resolved_query=resolved_query)
@@ -338,8 +399,12 @@ class LLMRouter:
         }
         if self.gym_slots:
             payload["recent_gym_slots"] = self.gym_slots
+        if self.read_context.get("roles") or self.read_context.get("lookups"):
+            payload["recent_reads"] = self.read_context
         if self.action_draft is not None:
             payload["campus_action_draft"] = self.action_draft.model_dump()
+            payload["campus_action_draft_interrupted"] = self.action_draft_interrupted
+            payload["campus_action_draft_collecting"] = self.action_draft_collecting
         return payload
 
     async def _scope(self, payload):
@@ -356,8 +421,15 @@ class LLMRouter:
                 f"{OFFICIAL_SOURCE_ROUTE_RULES}"
                 f"{policy_scope}"
                 '查具体日期的教室空闲、场馆余量、活动时段、授课、个人日程或图书到期时，输出 {"campus":true}。'
+                '询问校园活动简介、做什么、有哪些环节，或按主题找校园活动时，输出 {"campus":true}。'
                 '用户接着 recent_gym_slots 选择桌号或时段并发起预约时，输出 {"campus":true}。'
+                'recent_reads 记录上轮的查询和角色。若本轮在接着查询、筛选、选看前文的某项或回答查询缺项，'
+                '输出 {"follow_up":true,"resolved_query":"结合上轮目标和本轮选择的完整查询"}。'
+                "这适用于全部校园业务、介绍与路线、资料或公众号检索、具体消息的真伪核实。"
+                "按当前请求区分继续查询、明确委托办理、回应草稿和新话题。"
                 '用户正在补充或更正 campus_action_draft 的字段时，输出 {"campus":true}。'
+                "在紧接缺项提示时，单独的书名、活动名、借阅天数或场地号是对原事项的回答。"
+                "若 campus_action_draft_interrupted 为真，先看本轮是否明确回到原事项。"
                 '凡是涉及或无法排除需要校园资料或校内业务的任务，输出 {"campus":true}。'
                 '用户要查询学校公众号名称、查询公众号文章或读取公众号正文时，输出 {"wechat_lookup":true}。'
                 "如果本轮在补充一个已经明确的校内查询，把完整查询写入同一个 JSON 的 resolved_query 字段。"
@@ -396,6 +468,7 @@ class LLMRouter:
     async def _plan(
         self, request: ClusterRequest, catalog: tuple[AgentProfile, ...], payload: dict, *, campus_only: bool,
     ) -> RoutePlan:
+        today = datetime.now(CAMPUS_TIME_ZONE).date()
         capabilities = {}
         if self.allow_direct and self.capabilities is not None:
             capabilities = {agent["id"]: agent for agent in await self.capabilities(catalog)}
@@ -445,7 +518,7 @@ class LLMRouter:
             if self.allow_action_plans and timetable_available:
                 plan_instruction += TIMETABLE_PLAN_RULES
             if self.allow_action_plans and (service_actions or timetable_available):
-                payload["campus_today"] = datetime.now(CAMPUS_TIME_ZONE).date().isoformat()
+                payload["campus_today"] = today.isoformat()
         else:
             plan_instruction = (
                 "根据角色自我介绍，从清单里选出回答 query 所需的最少角色。"
@@ -491,7 +564,8 @@ class LLMRouter:
             if parts := _question_parts(
                 decision["parts"],
                 lambda route: self._parse_plan(
-                    route, catalog, allowed, service_actions, available_actions, timetable_available, campus_only=False,
+                    route, catalog, allowed, service_actions, available_actions, timetable_available,
+                    query=request.query, today=today, campus_only=False,
                 ),
             ):
                 return RoutePlan(parts=parts)
@@ -500,7 +574,8 @@ class LLMRouter:
             return RoutePlan(direct=True)
         plan = self._parse_plan(
             decision, catalog, allowed, service_actions, available_actions, timetable_available,
-            campus_only=campus_only, resolved_query=payload.get("resolved_query"),
+            query=request.query, today=today, campus_only=campus_only, resolved_query=payload.get("resolved_query"),
+            continuing_read=payload.get("read_follow_up", False),
         )
         if plan is not None:
             return plan
@@ -510,7 +585,7 @@ class LLMRouter:
 
     def _parse_plan(
         self, decision, catalog, allowed, service_actions, available_actions, timetable_available,
-        *, campus_only, resolved_query=None,
+        *, query: str, today: date, campus_only, resolved_query=None, continuing_read=False,
     ) -> RoutePlan | None:
         if self.allow_direct:
             if not campus_only and (support := _support_plan(decision)):
@@ -523,9 +598,23 @@ class LLMRouter:
                 return RoutePlan(direct=True, general=True)
             if set(decision) == {"direct"} and decision["direct"] is True:
                 return RoutePlan(direct=True)
+            if self.allow_action_plans and timetable_available and set(decision) == {"continue_timetable"}:
+                try:
+                    lookup = CampusTimetableInput.continue_lookup(self.read_context.get("lookups", ()), decision["continue_timetable"])
+                except ValueError:
+                    return RoutePlan(clarification="你想接着看刚才哪一项查询？")
+                return RoutePlan(timetable_query=lookup)
             if self.allow_action_plans and timetable_available and set(decision) == {"timetable_query"}:
                 try:
-                    query = CampusTimetableInput.model_validate(decision["timetable_query"])
+                    fields = decision["timetable_query"]
+                    recent = [read for read in self.read_context.get("lookups", ())
+                              if isinstance(fields, dict) and read["service"] == fields.get("service")]
+                    if continuing_read and len(recent) == 1:
+                        query = CampusTimetableInput.continue_lookup(recent, {"changes": {
+                            key: val for key, val in fields.items() if key != "service"
+                        }})
+                    else:
+                        query = CampusTimetableInput.model_validate(fields)
                 except ValueError:
                     return _single_role(AgentId.CAMPUS_SERVICES)
                 return RoutePlan(timetable_query=query)
@@ -542,31 +631,61 @@ class LLMRouter:
                                                "当前账号可办理的校园服务"),
                     )
                 return RoutePlan(clarification="暂时无法确认这项服务的办理入口。")
+            draft = None
             if self.allow_action_plans and set(decision) == {"continue_campus_action"}:
                 draft, update = self.action_draft, decision["continue_campus_action"]
-                if draft is None or not isinstance(update, dict) or update.keys() - {"target", "arguments"}:
+                if (draft is None or not isinstance(update, dict) or update.keys() - {"action", "target", "arguments"}
+                        or update.get("action", draft.action) != draft.action):
                     return RoutePlan(clarification="请告诉我要补充或修改哪项信息。")
-                try:
-                    change = CampusActionPlan.model_validate({**update, "action": draft.action})
-                except ValueError:
-                    return RoutePlan(clarification="请核对你要补充的信息。")
-                if not change.target and not change.arguments:
-                    return RoutePlan(clarification="请告诉我要补充或修改哪项信息。")
-                decision = {"campus_action": {"action": draft.action, "target": change.target or draft.target,
-                                              "arguments": {**draft.arguments, **change.arguments}}}
+                decision = {"campus_action": {"action": draft.action, "target": update.get("target") or "",
+                                              "arguments": update.get("arguments") or {}}}
+            if self.allow_action_plans and set(decision) == {"campus_action"}:
+                action = decision["campus_action"]
+                if isinstance(action, str) and action in service_actions:
+                    decision = {"campus_action": {"action": action}}
             if self.allow_action_plans and set(decision) == {"campus_action"} and isinstance(decision["campus_action"], dict):
+                candidate = decision["campus_action"]
+                arguments = candidate.get("arguments", {})
+                gym = candidate.get("action") == "gym.start"
+                if gym and isinstance(arguments, dict):
+                    if draft is not None or not self.gym_slots:
+                        arguments = ground_gym_updates(query, arguments, draft.arguments if draft else {}, today)
+                    elif type(arguments.get("court_id")) is int:
+                        arguments = {**arguments, "court_id": str(arguments["court_id"])}
+                    candidate = {**candidate, "arguments": arguments}
+                if candidate.get("action") == "library.start" and isinstance(arguments, dict):
+                    target = candidate.get("target")
+                    title = target if isinstance(target, str) and target else draft.target if draft else ""
+                    duration = loan_duration_update(query, title)
+                    arguments = {key: value for key, value in arguments.items() if key != "duration_days"}
+                    if duration is not None:
+                        arguments["duration_days"] = duration
+                    candidate = {**candidate, "arguments": arguments}
+                if (draft is not None and not self.action_draft_interrupted and not draft.target
+                        and not candidate.get("target") and not candidate.get("arguments")):
+                    literal = query.strip().rstrip("。！!")
+                    if re.fullmatch(r"[^，,。；;？?\r\n]{1,96}", literal):
+                        candidate = {**candidate, "target": literal}
                 try:
-                    action_plan = CampusActionPlan.model_validate(decision["campus_action"])
+                    action_plan = CampusActionPlan.model_validate(candidate)
+                    if draft is not None:
+                        if not action_plan.target and not action_plan.arguments and (
+                            not gym or {"date", "start_time", "court_id"} <= draft.arguments.keys()
+                        ):
+                            return RoutePlan(clarification="请告诉我要补充或修改哪项信息。")
+                        action_plan = CampusActionPlan(
+                            action=draft.action, target=action_plan.target or draft.target,
+                            arguments={**draft.arguments, **action_plan.arguments},
+                        )
                 except ValueError:
-                    return RoutePlan(clarification="请写明要办理的事项、对象和所需资料。")
+                    message = "请核对你要补充的信息。" if draft is not None else "请写明要办理的事项、对象和所需资料。"
+                    return RoutePlan(clarification=message)
                 registered = service_actions.get(action_plan.action)
                 if registered and action_plan.arguments.keys() <= registered.get("arguments", {}).keys():
                     return RoutePlan(campus_action=action_plan)
                 return RoutePlan(clarification="请核对这项校园业务及其所需资料。")
             if set(decision) == {"campus_action"} and isinstance(decision["campus_action"], str):
                 action_id = decision["campus_action"]
-                if self.allow_action_plans and action_id in service_actions:
-                    return RoutePlan(campus_action=CampusActionPlan(action=action_id))
                 action = available_actions.get(action_id)
                 if action:
                     required = "、".join(action["required_fields"])

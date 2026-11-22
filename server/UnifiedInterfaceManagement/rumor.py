@@ -17,6 +17,16 @@ _NAVIGATION_DIRS = ("/posts/", "/topics/", "/rumors/", "/reports/", "/student/re
 _MAX_RESPONSE = 18 * 1024 * 1024
 _PAGE_LINK = re.compile(rb'((?:href|src|action|data-href|data-job)=["\x27])(/(?!/))')
 _SCRIPT_LINK = re.compile(rb'((?:\.href|\.src)\s*=\s*["\x27])(/(?!/))')
+_PAGE_HEADER = re.compile(rb"<header\b[^>]*>.*?</header\s*>", re.I | re.S)
+_LOCAL_ACCOUNT_LINK = re.compile(
+    rb"""<a\b[^<>]*?\shref\s*=\s*(["'])/(?:login|logout)\1[^<>]*>.*?</a\s*>""", re.I | re.S,
+)
+_MAIN_TAG = re.compile(rb"<main\b[^>]*>", re.I)
+_BODY_TAG = re.compile(rb"<body\b[^>]*>", re.I)
+_RETURN_NAV = (
+    '<nav class="filters actions-bar" aria-label="管理导航">'
+    '<a href="/admin#rumor"><span aria-hidden="true">←</span> 返回校园助手管理台</a></nav>'
+).encode("utf-8")
 _UNSAFE_PATH = re.compile(r"[\x00-\x1f\x7f%\\]")
 _JSON = {"Accept": "application/json"}
 _CSP = (
@@ -91,12 +101,12 @@ def _admin_path(tail, method):
 
 def _rewrite(body, path, media):
     if media == "text/html":
+        body = _PAGE_HEADER.sub(lambda header: _LOCAL_ACCOUNT_LINK.sub(b"", header[0]), body, count=1)
         body = _PAGE_LINK.sub(lambda value: value[1] + ADMIN_PREFIX.encode() + value[2], body)
         body = _SCRIPT_LINK.sub(lambda value: value[1] + ADMIN_PREFIX.encode() + value[2], body)
-        return body.replace(
-            '<a class="svc" href="/admin/rumor/login">切换账号</a>'.encode("utf-8"),
-            '<a class="svc" href="/admin">返回校园助手管理台</a>'.encode("utf-8"),
-        )
+        # Add the parent link after rewriting the rumor service's own root-relative links.
+        container = _MAIN_TAG if _MAIN_TAG.search(body) else _BODY_TAG
+        return container.sub(lambda tag: tag[0] + _RETURN_NAV, body, count=1)
     if path == "/static/site.js":
         text = body.decode("utf-8").removeprefix('"use strict";').lstrip("\r\n")
         text = text.replace("fetch(path, {", "fetch(rumorPath(path), {")

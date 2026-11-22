@@ -8,3 +8,4 @@ PyJWT[crypto]>=2.10,<3
 python3-saml>=1.16,<2
 defusedxml>=0.7,<1
 Pillow>=12,<13
+playwright>=1.56,<2

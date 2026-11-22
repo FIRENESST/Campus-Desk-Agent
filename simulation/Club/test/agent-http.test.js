@@ -14,7 +14,7 @@ beforeEach(async () => {
       startsAt: '2026-11-13T19:30', endsAt: '2026-11-13T21:00', capacity: 1 },
     { id: 'film', name: '旧城胶片漫步', description: '沿街取景', location: '南门集合',
       startsAt: '2026-11-14T14:00', endsAt: '2026-11-14T16:30', capacity: 2 },
-  ]);
+  ], { now: () => Date.parse('2026-11-01T00:00:00+08:00') });
   await new Promise((resolve) => {
     server = createApp({ store, managementToken: 'test-management-token' }).listen(0, '127.0.0.1', resolve);
   });
@@ -24,6 +24,31 @@ beforeEach(async () => {
 afterEach(async () => {
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   store.close();
+});
+
+test('在线活动管理与公开目录共享版本、时间和已报名名额', async () => {
+  const path = origin + '/managed/activity-list';
+  const id = 'campus-' + 'a'.repeat(32);
+  const headers = { authorization: 'Bearer test-management-token', 'content-type': 'application/json' };
+  const write = (payload, key = id) => fetch(path + '/' + key, { method: 'PATCH', headers, body: JSON.stringify(payload) });
+  const fields = { name: '工作坊', location: '南楼', description: '制作学生刊物', starts_at: '2026-11-10T18:30',
+    ends_at: '2026-11-10T20:30', capacity: 3 };
+  assert.equal((await fetch(path)).status, 401);
+  assert.equal((await write({ action: 'create', ...fields })).status, 200);
+  assert.equal((await write({ action: 'create', ...fields })).status, 200);
+  store.registerActivity({ activityId: id, participantName: 'student1' });
+  store.registerActivity({ activityId: id, participantName: 'student2' });
+  assert.equal((await write({ action: 'update', ...fields, version: 1, capacity: 1 })).status, 409);
+  assert.equal((await write({ action: 'update', ...fields, version: 1, name: '新名称' })).status, 200);
+  const { items } = await (await fetch(path + '?offset=0', { headers })).json();
+  assert.equal(items[0].name, '新名称');
+  assert.equal(items[0].remaining, 1);
+  assert.equal(store.listActivities().find(item => item.id === id).name, '新名称');
+  assert.equal((await write({ action: 'delete', version: 1 })).status, 409);
+  assert.equal((await write({ action: 'delete', version: 2 })).status, 200);
+  assert.equal((await write({ action: 'create', ...fields })).status, 409);
+  assert.deepEqual(store.registrationsFor(['student1']), []);
+  assert.equal((await write({ action: 'update', ...fields, version: 1 }, 'film')).status, 200);
 });
 
 test('社团目录按账号展示管理权限，只公开已发布活动', async () => {

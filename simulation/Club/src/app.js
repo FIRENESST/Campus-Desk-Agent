@@ -195,6 +195,7 @@ export function createApp({ store, managementToken } = {}) {
   };
 
   app.use(express.json());
+  app.use((_req, _res, next) => { store.expireActivities(); next(); });
   const protectedHeader = managementToken && Buffer.from(`Bearer ${managementToken}`);
   function managed(request, response, next) {
     const received = Buffer.from(request.get('authorization') || '');
@@ -260,6 +261,18 @@ export function createApp({ store, managementToken } = {}) {
     const offset = req.query.offset ?? '0';
     if (typeof offset !== 'string' || !/^[0-9]{1,5}$/.test(offset)) throw new ClubError('INVALID_ARGUMENT', '分页无效');
     return store.archiveQueue(Number(offset));
+  }));
+  app.get('/managed/activity-list', managed, (req, res) => replyManaged(res, () => {
+    const offset = req.query.offset ?? '0';
+    if (typeof offset !== 'string' || !/^[0-9]{1,5}$/.test(offset)) throw new ClubError('INVALID_ARGUMENT', '分页无效');
+    return store.adminActivities(Number(offset));
+  }));
+  app.patch('/managed/activity-list/:id', managed, (req, res) => replyManaged(res, () => {
+    const { id } = req.params;
+    if (!/^[a-zA-Z0-9_-]{1,96}$/.test(id) || (req.body?.action === 'create' && !/^campus-[a-f0-9]{32}$/.test(id))) {
+      throw new ClubError('INVALID_ARGUMENT', '活动标识无效');
+    }
+    return store.adminChangeActivity(id, req.body ?? {});
   }));
   function changeArchive(req, action, owner) {
     const { version, activity_id: activityId } = req.body ?? {};

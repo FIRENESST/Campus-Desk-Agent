@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,10 @@ from .campus_profiles import GRADES
 from .config import Settings
 from .database import Database
 from .errors import ServiceError, not_found
-from .minta_clubs import AdminArchiveCommand, ClubReview, change_club_archive, list_club_archives, review_clubs
+from .minta_clubs import (
+    AdminArchiveCommand, CatalogActivityCommand, ClubReview, admin_activity_catalog,
+    change_club_archive, list_club_archives, review_clubs,
+)
 from .minta_operations import CampusGateway, CampusOperations, campus_catalog
 from .roles import AcademicTitle, UserRole
 from .security import email_address
@@ -355,6 +359,14 @@ async def _execute(dsn, action, args, *, cas_accounts=None):
             return await db.run(lambda c: save_rule(c, service, resource_id, rule))
         if action == "club_reviews":
             return await review_clubs(CampusGateway(), offset=args["offset"])
+        if action == "activity_list":
+            return await admin_activity_catalog(CampusGateway(), offset=args["offset"])
+        if action == "activity_change":
+            record = args["id"]
+            if not isinstance(record, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", record):
+                raise ServiceError(422, "invalid_id", "活动标识无效")
+            return await admin_activity_catalog(CampusGateway(), activity_id=record,
+                                                command=_model(CatalogActivityCommand, args["payload"]).root)
         if action == "club_review":
             return await review_clubs(CampusGateway(), club_id=str(_uuid(args["id"])), review=_model(ClubReview, args["payload"]))
         if action == "club_archives":

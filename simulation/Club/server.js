@@ -18,6 +18,11 @@ const key = readFileSync(keyFile);
 if (key.length !== 32) throw new Error('社团管理密钥格式无效');
 const managementToken = createHmac('sha256', key).update('minta-club-management-v1').digest('hex');
 const store = createStore(undefined, { database: fileURLToPath(new URL('club.sqlite3', data)) });
+const expiryTimer = setInterval(() => {
+  try { store.expireActivities(); }
+  catch (error) { console.error('校园活动到期清理失败，将在下一轮重试', error.message); }
+}, 30_000);
+expiryTimer.unref();
 
 createApp({ store, managementToken }).listen(port, host, () => {
   console.log(`社团服务已启动：http://${host}:${port}`);

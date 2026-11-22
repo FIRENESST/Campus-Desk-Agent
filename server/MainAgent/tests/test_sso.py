@@ -80,7 +80,7 @@ class OIDCIntegrationTests(SSOTestCase):
 
     async def test_provider_selection_and_new_oidc_account(self):
         discovery = (await self.client.get("/v1/auth/providers")).json()
-        self.assertEqual([item["type"] for item in discovery["providers"]], ["password", "oidc"])
+        self.assertEqual([item["type"] for item in discovery["providers"]], ["password", "oidc", "demo"])
         self.assertEqual(discovery["supported_sso_protocols"], ["oidc", "cas", "saml2"])
         self.idp.overrides.update(role="teacher", academic_title="教授")
         headers = await self.login_sso()

@@ -6,6 +6,7 @@ from uuid import UUID, uuid5
 from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, model_validator
 
 from ..campus_cluster.activity_time import ActivityTimestamp, validate_activity_range
+from ..campus_cluster.library_catalog import ResourceId
 from .campus_access import AcademicAudience
 from .errors import ServiceError
 from .minta_operations import GatewayRejected, GatewayUncertain, academic_viewer
@@ -43,8 +44,7 @@ class ArchiveClub(ClubInput):
     version: Version
 
 
-class ActivityDetails(ClubInput):
-    id: Identifier
+class ActivityFields(ClubInput):
     name: Annotated[str, Field(min_length=1, max_length=100)]
     description: Annotated[str, Field(min_length=1, max_length=1000)]
     location: Annotated[str, Field(min_length=1, max_length=120)]
@@ -56,6 +56,30 @@ class ActivityDetails(ClubInput):
     def ordered_times(self):
         validate_activity_range(self.starts_at, self.ends_at)
         return self
+
+
+class ActivityDetails(ActivityFields):
+    id: Identifier
+
+
+class CreateCatalogActivity(ActivityFields):
+    action: Literal["create"]
+
+
+class UpdateCatalogActivity(ActivityFields):
+    action: Literal["update"]
+    version: Version
+
+
+class DeleteCatalogActivity(ClubInput):
+    action: Literal["delete"]
+    version: Version
+
+
+class CatalogActivityCommand(RootModel[Annotated[
+    CreateCatalogActivity | UpdateCatalogActivity | DeleteCatalogActivity, Field(discriminator="action"),
+]]):
+    pass
 
 
 class PublishActivity(ActivityDetails):
@@ -110,6 +134,40 @@ class ManagedActivity(BaseModel):
     points: Annotated[int, Field(ge=1, le=4)] | None = None
     version: int
     archived: bool
+
+
+class CatalogActivityRow(ManagedActivity):
+    id: ResourceId
+    club_name: str | None = None
+
+
+class CatalogActivityPage(BaseModel):
+    items: list[CatalogActivityRow] = Field(max_length=40)
+    next_offset: Annotated[int, Field(ge=0)] | None
+
+
+async def admin_activity_catalog(gateway, *, offset=0, activity_id=None, command=None):
+    path = "/club/managed/activity-list"
+    try:
+        if command is None:
+            return CatalogActivityPage.model_validate(await gateway.request("GET", f"{path}?offset={offset}")).model_dump()
+        result = await gateway.request("PATCH", f"{path}/{activity_id}", command.model_dump())
+        if command.action == "delete":
+            if result.get("id") != activity_id or result.get("deleted") is not True:
+                raise GatewayUncertain
+            return {"id": activity_id, "deleted": True}
+        activity = CatalogActivityRow.model_validate(result["activity"])
+        if activity.id != activity_id:
+            raise GatewayUncertain
+        return {"activity": activity.model_dump()}
+    except GatewayRejected as exc:
+        if exc.code == "CONFLICT":
+            raise ServiceError(409, "activity_changed", "请刷新后核对活动版本和已报名人数。") from None
+        if exc.code == "INVALID_ARGUMENT":
+            raise ServiceError(422, "invalid_activity", "请检查活动内容、名额和起止时间。结束时间须晚于现在。") from None
+        raise exc.as_service_error() from None
+    except (GatewayUncertain, KeyError, ValidationError):
+        raise ServiceError(502, "activity_catalog_unavailable", "暂时无法确认活动列表，请刷新查看。") from None
 
 
 class ClubSummary(BaseModel):

@@ -135,6 +135,8 @@ external status
 
 在主管理器执行 `start core` 和 `start mintagw` 可同时启动 RAG、MCP 和校园应用的后端服务。
 
+如果之前通过 `simulation/start_all.ps1` 单独启动过模拟环境，先在 PowerShell 运行 `.\simulation\stop_all.ps1`，再在主管理器运行 `start mintagw`。两种入口共用网关和五个后端的固定端口。
+
 | 控制台命令 | 作用 |
 | --- | --- |
 | `external status` | 查看网站与 CAS 的局域网地址、代理和网站进程状态 |

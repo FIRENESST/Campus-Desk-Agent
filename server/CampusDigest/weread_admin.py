@@ -5,9 +5,9 @@ import json
 import re
 from datetime import datetime
 from threading import Lock, Thread
-from time import monotonic
+from time import monotonic, time
 
-from .weread_poll import WEREAD_POLL_SECONDS
+from .weread_limits import COLLECTION_CADENCE, WEREAD_MAINTENANCE_SECONDS
 
 
 SHELF = "https://weread.qq.com/web/shelf/sync?userVid=&synckey=0"
@@ -17,12 +17,13 @@ MAX_QR_BASE64 = 128 * 1024
 
 
 class WeReadAdmin:
-    def __init__(self, accounts, cookies, shelf, login_status, start_login):
+    def __init__(self, accounts, cookies, shelf, login_status, start_login, *, limits=None):
         self.accounts = accounts
         self.cookies = cookies
         self.shelf = shelf
         self.login_status = login_status
         self.start_login = start_login
+        self.limits = limits
         self._lock = Lock()
         self._checking = False
         self._verified = None
@@ -39,15 +40,18 @@ class WeReadAdmin:
                     result = json.loads(self.shelf(jar, SHELF))
                 except (OSError, TypeError, ValueError):
                     result = {}
+                if self.limits is not None and self.limits.observe("shelf", result) > time():
+                    state = "unknown"
+                    break
                 if isinstance(result, dict) and isinstance(result.get("books"), list):
                     state = "online"
                     break
-                if not isinstance(result, dict) or result.get("errCode") not in (-2010, -2012):
+                if not isinstance(result, dict) or str(result.get("errCode")) not in ("-2010", "-2012"):
                     state = "unknown"
         finally:
             with self._lock:
                 self._state, self._verified = state, fingerprint
-                self._recheck_at = monotonic() + WEREAD_POLL_SECONDS
+                self._recheck_at = monotonic() + WEREAD_MAINTENANCE_SECONDS
                 self._checking = False
 
     def _session(self):
@@ -60,6 +64,8 @@ class WeReadAdmin:
             return "needs_login"
         with self._lock:
             changed = fingerprint != self._verified
+            if self.limits is not None and self.limits.retry_at() > time():
+                return "unknown" if changed else self._state
             if not self._checking and (changed or monotonic() >= self._recheck_at):
                 self._checking = True
                 Thread(target=self._verify, args=(accounts, fingerprint), daemon=True).start()
@@ -74,7 +80,10 @@ class WeReadAdmin:
                     phase = "failed"
             except (TypeError, ValueError):
                 pass
-        data = {"session": self._session(), "phase": phase if phase in SCAN_PHASES else "idle"}
+        data = {"session": self._session(), "phase": phase if phase in SCAN_PHASES else "idle",
+                **COLLECTION_CADENCE}
+        if self.limits is not None:
+            data["rate_limit"] = self.limits.status()
         if include_qr and phase == "waiting_scan":
             encoded = scan.get("qr_png_base64")
             if isinstance(encoded, str) and 0 < len(encoded) <= MAX_QR_BASE64:

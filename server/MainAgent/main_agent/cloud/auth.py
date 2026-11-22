@@ -2,7 +2,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import ceil
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 
@@ -21,10 +21,11 @@ REGISTRATION_EMAIL_DOMAINS = frozenset({
     "gmail.com",
     "outlook.com", "hotmail.com", "live.com", "msn.com",
 })
+DEMO_SESSION_SECONDS = 4 * 60 * 60
 
 
 def user_view(row):
-    return {key: row[key] for key in ("id", "email", "display_name", "role", "academic_title", "created_at", "verified_at")}
+    return {key: row[key] for key in ("id", "email", "display_name", "role", "academic_title", "created_at", "verified_at", "is_demo")}
 
 
 def audit(connection, user_id, action, outcome, subject=None):
@@ -50,7 +51,7 @@ def set_user_role(dsn: str, email: str, role: UserRole | str, academic_title: st
             raise ValueError(f"职称请选择{'、'.join(AcademicTitle)}之一") from None
     with psycopg.connect(dsn, connect_timeout=10) as connection:
         account = connection.execute(
-            "UPDATE public.users SET role=%s,academic_title=%s,updated_at=now() WHERE email=%s RETURNING id",
+            "UPDATE public.users SET role=%s,academic_title=%s,updated_at=now() WHERE email=%s AND NOT is_demo RETURNING id",
             (role.value, academic_title, email),
         ).fetchone()
         if account is None:
@@ -63,6 +64,11 @@ class Principal:
     user_id: UUID
     session_id: UUID
     role: UserRole
+    is_demo: bool = False
+
+    def require_member(self):
+        if self.is_demo:
+            raise ServiceError(403, "demo_read_only", "演示账号可以问答和浏览校园应用。请登录正式账号办理这项业务。")
 
 
 def email_cooldown(seconds):
@@ -207,6 +213,27 @@ class AuthService:
 
         return await self.db.run(issue)
 
+    async def demo_login(self, ip, label):
+        if not self.settings.demo_login_enabled:
+            raise not_found()
+        await self.rate_limit("demo.login.ip", ip, 10, 900)
+        email = f"{uuid4().hex}@demo.campus.invalid"
+
+        def issue(connection):
+            user = connection.execute(
+                "INSERT INTO users(email,display_name,is_demo) VALUES (%s,'演示同学',TRUE) RETURNING id",
+                (email,),
+            ).fetchone()
+            session = connection.execute(
+                """INSERT INTO auth_sessions(user_id,label,auth_method,expires_at)
+                VALUES (%s,%s,'demo',now()+%s*interval '1 second') RETURNING id,expires_at""",
+                (user["id"], label[:200], min(DEMO_SESSION_SECONDS, self.settings.session_seconds)),
+            ).fetchone()
+            audit(connection, user["id"], "demo.login", "accepted")
+            return self._issue(connection, session["id"], session["expires_at"])
+
+        return await self.db.run(issue)
+
     async def remember(self, secret, ip):
         await self.rate_limit("remember.ip", ip, 120, 900)
         hashed = token_hash(secret, "rm")
@@ -238,16 +265,17 @@ class AuthService:
 
     async def authenticate(self, secret):
         row = await self.db.run(lambda c: c.execute(
-            """SELECT s.id AS session_id,s.user_id,u.role FROM auth_tokens t
+            """SELECT s.id AS session_id,s.user_id,u.role,u.is_demo FROM auth_tokens t
             JOIN auth_sessions s ON s.id=t.session_id JOIN users u ON u.id=s.user_id
             WHERE t.token_hash=%s AND t.kind='access' AND t.consumed_at IS NULL
               AND t.expires_at>now() AND s.expires_at>now() AND s.revoked_at IS NULL AND u.is_active
-              AND (%s = FALSE OR u.verified_at IS NOT NULL)""",
-            (token_hash(secret, "ac"), self.settings.require_verified_email),
+              AND u.is_demo = (s.auth_method='demo')
+              AND CASE WHEN u.is_demo THEN %s ELSE (%s=FALSE OR u.verified_at IS NOT NULL) END""",
+            (token_hash(secret, "ac"), self.settings.demo_login_enabled, self.settings.require_verified_email),
         ).fetchone())
         if not row:
             raise unauthorized()
-        return Principal(row["user_id"], row["session_id"], UserRole(row["role"]))
+        return Principal(row["user_id"], row["session_id"], UserRole(row["role"]), row["is_demo"])
 
     async def refresh(self, secret, ip):
         await self.rate_limit("refresh.ip", ip, 120, 900)
@@ -269,8 +297,10 @@ class AuthService:
                 audit(connection, session["user_id"], "refresh", "replay_revoked")
                 return None  # Commit revocation before returning 401.
             active = connection.execute(
-                "SELECT 1 FROM users WHERE id=%s AND is_active AND (%s=FALSE OR verified_at IS NOT NULL)",
-                (session["user_id"], self.settings.require_verified_email),
+                """SELECT 1 FROM users WHERE id=%s AND is_active AND is_demo = %s
+                AND CASE WHEN is_demo THEN %s ELSE (%s=FALSE OR verified_at IS NOT NULL) END""",
+                (session["user_id"], session["auth_method"] == "demo", self.settings.demo_login_enabled,
+                 self.settings.require_verified_email),
             ).fetchone()
             if not active or session["revoked_at"] or session["expires_at"] <= datetime.now(timezone.utc) or not old["valid"]:
                 return None
@@ -297,7 +327,7 @@ class AuthService:
         secret = token(EMAIL_TOKEN_PREFIXES[purpose])
 
         def create(connection):
-            user = connection.execute("SELECT * FROM users WHERE email=%s AND is_active FOR UPDATE", (email,)).fetchone()
+            user = connection.execute("SELECT * FROM users WHERE email=%s AND is_active AND NOT is_demo FOR UPDATE", (email,)).fetchone()
             if not user or purpose == "verify" and user["verified_at"]:
                 return None
             # Registration also issues a verification token. Keep the public response generic.

@@ -403,9 +403,26 @@ class PostgresStore:
                 CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s
                     THEN r.result_status END AS reply_status,
                 CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s THEN (
-                    SELECT jsonb_agg(a.payload->'rows' ORDER BY a.id) FROM run_artifacts a
-                    WHERE a.run_id=r.id AND a.kind='timetable' AND a.payload->>'service'='gym'
-                ) END AS gym_timetables,
+                    SELECT jsonb_agg(jsonb_build_object('service', a.payload->'service',
+                                         'rows', a.payload->'rows', 'query', a.payload->'query',
+                                         'date', a.payload->'date', 'end_date', a.payload->'end_date', 'page', a.payload->'page',
+                                         'verified', a.payload->'verified', 'start_time', a.payload->'start_time',
+                                         'end_time', a.payload->'end_time')
+                                     ORDER BY a.id) FROM run_artifacts a
+                    WHERE a.run_id=r.id AND a.kind='timetable'
+                ) END AS displayed_timetables,
+                CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s THEN (
+                    SELECT jsonb_agg(jsonb_build_object('receipt', e.item->'content', 'arguments', e.item->'arguments_json')
+                                     ORDER BY a.id, e.ordinal)
+                    FROM run_artifacts a CROSS JOIN LATERAL jsonb_array_elements(a.payload->'items')
+                        WITH ORDINALITY AS e(item, ordinal)
+                    WHERE a.run_id=r.id AND a.kind='evidence' AND e.item->>'source'='campus_timetable'
+                        AND e.item->>'kind'='tool' AND e.item->>'status'='success'
+                ) END AS specialist_timetables,
+                CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s THEN ARRAY(
+                    SELECT DISTINCT step.agent_id FROM run_steps step WHERE step.run_id=r.id
+                    AND step.agent_id IN ('campus_services','information_search','campus_introduction','rumor_assessment')
+                ) END AS campus_roles,
                 s.step_id IS NOT NULL OR (
                     m.role='user' AND r.finished_at<=%s
                     AND EXISTS (SELECT 1 FROM chat_turn_effects e WHERE e.run_id=r.id)
@@ -419,6 +436,7 @@ class PostgresStore:
                 s.result->>'classroom_confirmation'='true' AS classroom_confirmation,
                 s.result->>'classroom_target' AS classroom_target,
                 COALESCE(s.result->>'compound_reply',s.result->>'content') AS campus_action_reply,
+                s.result->>'content' AS campus_action_preview,
                 CASE WHEN s.status='needs_input' AND r.status='succeeded'
                     THEN s.result->'campus_action_draft' END AS campus_action_draft,
                 CASE WHEN s.status='needs_input' AND r.status='succeeded'
@@ -430,6 +448,7 @@ class PostgresStore:
                 AND m.run_id IS DISTINCT FROM %s AND (%s::bigint IS NULL OR m.id<%s)
                 ORDER BY m.id DESC LIMIT 40""",
                 (context["created_at"], context["created_at"], context["created_at"], context["created_at"],
+                 context["created_at"], context["created_at"],
                  context["conversation_id"], context["run_id"],
                  context["turn_start"], context["turn_start"]),
             ).fetchall()

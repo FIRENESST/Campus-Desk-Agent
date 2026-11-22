@@ -163,6 +163,41 @@ async function login(request, email, previous) {
   return { cookie, context };
 }
 
+test('one-click demo login uses a fresh private session and rejects cross-origin sign-in', async t => {
+  let visits = 0;
+  const { request } = await fixture(t, (input, res) => {
+    if (input.path === '/v1/auth/demo') {
+      assert.deepEqual(JSON.parse(input.body), {});
+      visits++;
+      return reply(res, 200, pair('access_demo_' + visits, 'refresh_demo_' + visits));
+    }
+    assert.equal(input.path, '/v1/me');
+    return reply(res, 200, { id: input.headers.authorization.at(-1), is_demo: true, campus_status: 'ready' });
+  });
+
+  const html = await (await request('/')).text();
+  assert.match(html, /id="demo-login"[^>]*>演示账号一键登录/);
+  const invalid = await request('/v1/auth/demo', { method: 'POST', data: {}, sameOrigin: false });
+  assert.equal(invalid.status, 403);
+  assert.equal(visits, 0);
+
+  const signIns = [];
+  for (const id of ['1', '2']) {
+    const response = await request('/v1/auth/demo', { method: 'POST', data: {} });
+    assert.equal(response.status, 204);
+    assert.equal(await response.text(), '');
+    const header = response.headers.get('set-cookie');
+    assert.match(header, /HttpOnly; SameSite=Lax/);
+    assert.doesNotMatch(header, /Max-Age|access_demo|refresh_demo/i);
+    const [cookie] = cookiesFrom(response);
+    const profile = await request('/v1/me', { cookie });
+    assert.deepEqual(await profile.json(), { id, is_demo: true, campus_status: 'ready' });
+    signIns.push([cookie, profile.headers.get('x-website-context')]);
+  }
+  assert.notEqual(signIns[0][0], signIns[1][0]);
+  assert.notEqual(signIns[0][1], signIns[1][1]);
+});
+
 test('keeps tokens private and rotates a browser session once for concurrent requests', async t => {
   let expired = false;
   let refreshes = 0;

@@ -274,7 +274,9 @@ class Gateway:
             return UpstreamResponse(upstream, service)
 
         if service == "rumor":
-            await self._check_user(request, token)
+            identity = await self._check_user(request, token)
+            if target == "tips" and identity.get("X-Campus-Account-Type") == "demo":
+                raise InterfaceError(403, "demo_read_only", "请登录正式账号提交校园线索。")
             return await student_request(request, target, self.client, self.settings)
 
         limit = MAX_BODY

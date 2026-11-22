@@ -1,9 +1,11 @@
 import json
+import socket
 import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -11,7 +13,7 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 
 from server.CampusDigest.index import MAX_ITEMS, DigestIndex, _item
-from server.CampusDigest.managed import _filters, _handler, _jobs, _runner, _wechat_filters
+from server.CampusDigest.managed import _CachedServer, _filters, _handler, _jobs, _runner, _wechat_filters
 
 
 class DigestAPI:
@@ -40,6 +42,13 @@ class DigestAPI:
 
 
 class DigestIndexTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Windows socket binding")
+    def test_cached_server_exclusively_owns_its_port(self):
+        for first, second in ((_CachedServer, ThreadingHTTPServer), (ThreadingHTTPServer, _CachedServer)):
+            with self.subTest(first=first), first(("127.0.0.1", 0), BaseHTTPRequestHandler) as server:
+                with self.assertRaises(OSError), second(server.server_address, BaseHTTPRequestHandler):
+                    self.fail("Both digest processes were able to listen on the same port")
+
     def test_cached_index_serves_saved_data_when_source_package_is_missing(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         path = directory / "digest.sqlite3"

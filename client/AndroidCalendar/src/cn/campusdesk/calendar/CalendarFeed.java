@@ -37,6 +37,7 @@ final class CalendarFeed {
         final String title;
         final String location;
         final String category;
+        final boolean transparent;
         final long start;
         final long end;
 
@@ -45,6 +46,7 @@ final class CalendarFeed {
             title = unescape(values.getOrDefault("SUMMARY", ""));
             location = unescape(values.getOrDefault("LOCATION", ""));
             category = unescape(values.getOrDefault("CATEGORIES", ""));
+            transparent = "TRANSPARENT".equalsIgnoreCase(values.get("TRANSP"));
             try {
                 start = instant(values.getOrDefault("DTSTART", ""));
                 end = instant(values.getOrDefault("DTEND", ""));

@@ -331,7 +331,7 @@ function newView(record = null) {
 
 const state = {
   user: null, generation: 0, instances: [], space: null, view: newView(),
-  campus: false, pending: new Map(), authMode: 'login', authBusy: false, instancesLoaded: false, instanceRequest: 0,
+  campus: false, demoAvailable: false, pending: new Map(), authMode: 'login', authBusy: false, instancesLoaded: false, instanceRequest: 0,
   watches: new Map(), withdrawnRuns: new Set(),
 };
 let instanceEditor = null;
@@ -533,6 +533,7 @@ function accountName(user) {
 function renderAccount() {
   byId('side-settings-hint').textContent = accountName(state.user) || state.user?.email || '外观与账号';
   byId('campus-login').hidden = !state.campus;
+  byId('demo-login').hidden = !state.demoAvailable;
   renderGreeting();
 }
 
@@ -1638,6 +1639,36 @@ function formData(form) {
   return Object.fromEntries([...new FormData(form)].filter(([name, value]) => name !== 'display_name' || value.trim()));
 }
 
+async function finishSignIn() {
+  const user = await api('/v1/me', { guest: true });
+  const shortcut = loginShortcut;
+  loginShortcut = null;
+  replaceUser(user, true);
+  showNotice(user.is_demo ? '已进入演示账号，可以体验问答和校园应用。' : undefined);
+  if (user.campus_status === 'ready') {
+    void listInstances();
+    if (shortcut) openCampusApp(shortcut);
+    else query.focus();
+  } else {
+    void openProfile();
+  }
+}
+
+async function handleDemoLogin(button) {
+  if (state.authBusy) return;
+  state.authBusy = button.disabled = true;
+  feedback('auth-feedback', '正在进入演示账号…');
+  try {
+    await api('/v1/auth/demo', { method: 'POST', data: {}, guest: true });
+    await finishSignIn();
+  } catch (err) {
+    feedback('auth-feedback', err.message, true);
+  } finally {
+    state.authBusy = button.disabled = false;
+    renderMailButtons();
+  }
+}
+
 async function handleAuth(form) {
   if (state.authBusy) return;
   const mode = form.dataset.authForm;
@@ -1670,18 +1701,7 @@ async function handleAuth(form) {
     }
     form.reset();
     if (mode === 'login') {
-      const user = await api('/v1/me', { guest: true });
-      const shortcut = loginShortcut;
-      loginShortcut = null;
-      replaceUser(user, true);
-      showNotice();
-      if (user.campus_status === 'ready') {
-        void listInstances();
-        if (shortcut) openCampusApp(shortcut);
-        else query.focus();
-      } else {
-        void openProfile();
-      }
+      await finishSignIn();
     } else if (mode === 'verify' || mode === 'reset') {
       const email = mode === 'verify' ? verificationEmail : resetEmail;
       if (email) authDialog.querySelector('[data-auth-form=login]').elements.email.value = email;
@@ -2032,9 +2052,13 @@ function openSettings() {
   byId('account-user-id').textContent = user?.id || '';
   if (user) {
     byId('account-name').textContent = accountName(user) || '校园助手账号';
-    byId('account-email').textContent = user.email;
+    byId('account-email').textContent = user.email || '';
+    byId('account-email').hidden = !user.email;
+    byId('open-profile').hidden = Boolean(user.is_demo);
+    byId('open-password-change').hidden = Boolean(user.is_demo);
     feedback('account-feedback');
-    byId('campus-account-state').textContent = user.campus_status === 'ready' ? '已绑定校园统一身份' : '需完成校园身份登记';
+    byId('campus-account-state').textContent = user.is_demo ? '演示账号' :
+      user.campus_status === 'ready' ? '已绑定校园统一身份' : '需完成校园身份登记';
   }
   if (!settingsDialog.open) settingsDialog.showModal();
   renderMailButtons();
@@ -2177,7 +2201,10 @@ async function initialize() {
     api('/v1/auth/providers', { guest: true }),
     api('/v1/me', { guest: true }),
   ]);
-  if (providers.status === 'fulfilled') state.campus = providers.value.providers.some(provider => provider.id === 'campus');
+  if (providers.status === 'fulfilled') {
+    state.campus = providers.value.providers.some(provider => provider.id === 'campus');
+    state.demoAvailable = providers.value.providers.some(provider => provider.id === 'demo');
+  }
   renderAccount();
   if (generation !== state.generation) return;
   if (account.status === 'fulfilled') {
@@ -2304,6 +2331,7 @@ for (const form of authDialog.querySelectorAll('[data-auth-form]')) {
   form.addEventListener('submit', event => { event.preventDefault(); void handleAuth(form); });
 }
 byId('campus-login').addEventListener('click', event => void beginCampus('login', event.currentTarget));
+byId('demo-login').addEventListener('click', event => void handleDemoLogin(event.currentTarget));
 byId('campus-link').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -2372,7 +2400,7 @@ passwordDialog.addEventListener('close', () => {
 bindUniversityWatermark();
 bindLandingScroll();
 bindHeroLens();
-try { avatarPreference.checked = localStorage.getItem(avatarStorageKey) === 'shown'; } catch { /* Optional media stays hidden. */ }
+try { avatarPreference.checked = localStorage.getItem(avatarStorageKey) !== 'hidden'; } catch { /* Show by default. */ }
 syncCampusAvatar();
 const hideAvatarGreeting = bindCampusAvatar(campusAvatar, () => state.user);
 window.addEventListener('scroll', updateHeroScroll, { passive: true });

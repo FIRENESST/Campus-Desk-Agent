@@ -7,8 +7,9 @@ const clockTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const demoTermStart = Date.UTC(2026, 8, 7);
 const dayMs = 86_400_000;
 const beijingOffset = 8 * 3_600_000;
+const pixelsPerMinute = 1.65;
 const eventsPath = '/v1/calendar/events';
-const eventLabels = { classroom: '教室预约', custom: '自定义事件' };
+const eventLabels = { classroom: '教室预约', gym: '场馆预约', loan_due: '还书提醒', custom: '自定义事件' };
 
 function beijingNow() {
   return new Date(Date.now() + beijingOffset);
@@ -59,7 +60,8 @@ function scheduleControls(controls, state, reload) {
   const now = beijingNow();
   state.week = 1 + Math.floor((now.getTime() - demoTermStart) / (7 * dayMs));
   state.day = (now.getUTCDay() + 6) % 7;
-  state.scale = 0;
+  state.scale = 2;
+  state.locateNow = true;
   const key = state.userId ? `campus-desk.schedule-courses.${state.userId}` : null;
   state.showCourses = true;
   if (key) {
@@ -76,7 +78,18 @@ function scheduleControls(controls, state, reload) {
   const next = button('›', 'outline-button', () => changeWeek(state.week + 1), '下一周');
   const weekPicker = element('div', 'schedule-week-picker');
   weekPicker.append(previous, select, next);
-  week.append(heading, weekPicker);
+  const locate = button('回到现在', 'link-button', () => {
+    const now = beijingNow();
+    const week = 1 + Math.floor((now.getTime() - demoTermStart) / (7 * dayMs));
+    state.day = (now.getUTCDay() + 6) % 7;
+    state.activityId = null;
+    state.scale = 2;
+    state.locateNow = true;
+    showScale();
+    if (week !== state.week) changeWeek(week, true);
+    else state.renderView?.();
+  });
+  week.append(heading, weekPicker, locate);
   fillWeekOptions();
 
   function fillWeekOptions() {
@@ -86,8 +99,9 @@ function scheduleControls(controls, state, reload) {
       .map(value => new Option(weekLabel(value), String(value), false, value === state.week)));
   }
 
-  function changeWeek(value) {
+  function changeWeek(value, locateNow = false) {
     if (value === state.week) return;
+    state.locateNow = locateNow;
     state.week = value;
     state.activityId = null;
     state.renderView = null;
@@ -140,6 +154,7 @@ function scheduleControls(controls, state, reload) {
   }
   function setScale(value) {
     if (value === state.scale) return;
+    state.locateNow = false;
     const direction = value > state.scale ? 'in' : 'out';
     state.scale = value;
     showScale();
@@ -194,13 +209,13 @@ function calendarCard(entry, teaching, openActivity, editEvent) {
   if (entry.kind === 'course') return courseCard(entry, teaching);
   if (entry.kind !== 'activity') {
     const card = entry.kind === 'custom' ? button('', 'schedule-course schedule-custom', () => editEvent(entry.id))
-      : element('div', 'schedule-course schedule-classroom');
+      : element('div', `schedule-course schedule-${entry.kind}`);
     if (entry.kind === 'custom') card.dataset.focusKey = `schedule-custom-${entry.id}`;
-    const time = segmentTime(entry);
-    card.title = [entry.title, time, entry.kind === 'custom' && entry.location].filter(Boolean).join(' · ');
+    const time = entry.kind === 'loan_due' ? `${entry.start_time} 到期` : segmentTime(entry);
+    card.title = [entry.title, time, entry.location].filter(Boolean).join(' · ');
     card.append(element('span', 'schedule-course-period', `${time} · ${eventLabels[entry.kind]}`), element('strong', '',
       entry.kind === 'classroom' ? entry.location : entry.title));
-    if (entry.kind === 'custom' && entry.location) card.append(element('span', 'schedule-course-detail', entry.location));
+    if (entry.kind !== 'classroom' && entry.location) card.append(element('span', 'schedule-course-detail', entry.location));
     return card;
   }
   const card = button('', 'schedule-course schedule-activity', () => openActivity(entry.id));
@@ -224,10 +239,11 @@ function segmentTime(entry) {
 }
 
 function sortedEntries(courses, dates, events) {
-  const columns = courses.map(column => column.map(course => ({ ...course, kind: 'course' })));
+  const columns = courses.map((column, day) => column.map(course => ({ ...course, kind: 'course', end_date: dates[day] })));
   for (const event of events) {
     dates.forEach((date, day) => {
-      if (date < event.date || date > event.end_date || date === event.end_date && event.end_time === '00:00') return;
+      if (date < event.date || date > event.end_date ||
+          (event.kind !== 'loan_due' && date === event.end_date && event.end_time === '00:00')) return;
       const continues = date > event.date;
       columns[day].push({ ...event, start_time: continues ? '00:00' : event.start_time, continues,
         segment_end: date < event.end_date ? '24:00' : event.end_time });
@@ -403,11 +419,11 @@ function clock(minutes) {
   return [Math.floor(minutes / 60), minutes % 60].map(value => String(value).padStart(2, '0')).join(':');
 }
 
-function hourView(entries, renderCard) {
+function hourView(entries, renderCard, date) {
   const view = element('div', 'schedule-hour-view');
+  const today = date === beijingNow().toISOString().slice(0, 10);
   const timed = entries.filter(entry => entry.start_time);
   const unscheduled = entries.filter(entry => !entry.start_time);
-  const pixelsPerMinute = 1.65;
   const lanes = [];
   const blocks = timed.map(entry => {
     const start = minutes(entry.start_time);
@@ -420,18 +436,18 @@ function hourView(entries, renderCard) {
     lanes[lane] = visibleUntil;
     return { start, visibleUntil, lane, entry };
   });
-  if (blocks.length) {
-    const start = Math.floor(blocks[0].start / 60) * 60;
-    const end = Math.max(...blocks.map(block => block.visibleUntil));
+  if (blocks.length || today) {
+    const start = today ? 0 : Math.floor(blocks[0].start / 60) * 60;
+    const end = Math.max(today ? 1440 : 0, ...blocks.map(block => block.visibleUntil));
     const hours = [];
     for (let hour = start; hour <= end && hour < 1440; hour += 60) hours.push(hour);
-    const points = [...new Set([...hours, ...blocks.flatMap(block => [block.start, block.visibleUntil])])]
+    const points = [...new Set([...hours, end, ...blocks.flatMap(block => [block.start, block.visibleUntil])])]
       .sort((a, b) => a - b);
     const rows = new Map(points.map((minute, index) => [minute, index + 1]));
     const tracks = points.slice(1).map((minute, index) => `${(minute - points[index]) * pixelsPerMinute}px`);
     tracks.push('auto');
     const grid = element('div', 'schedule-timeline');
-    grid.style.gridTemplateColumns = `48px repeat(${lanes.length}, minmax(152px, 1fr))`;
+    grid.style.gridTemplateColumns = `48px repeat(${Math.max(1, lanes.length)}, minmax(152px, 1fr))`;
     for (const hour of hours) {
       const text = clock(hour);
       const tick = element('time', 'schedule-hour-tick', text);
@@ -449,6 +465,12 @@ function hourView(entries, renderCard) {
       grid.append(slot);
     }
     grid.style.gridTemplateRows = tracks.join(' ');
+    if (today) {
+      const marker = element('time', 'schedule-now-marker');
+      marker.dataset.date = date;
+      marker.append(element('span'));
+      grid.append(marker);
+    }
     view.append(grid);
   }
   if (unscheduled.length) {
@@ -457,8 +479,31 @@ function hourView(entries, renderCard) {
   return view;
 }
 
-function renderSchedule({ schedule: payload, activities, personalEvents, scheduleError, activityError, registrationError,
-  restricted, eventsError, classroomUnavailable }, ui, state) {
+function updateScheduleClock(content, state) {
+  const instant = Date.now();
+  const now = new Date(instant + beijingOffset).toISOString();
+  for (const card of content.querySelectorAll('[data-schedule-end]')) {
+    const past = Number(card.dataset.scheduleEnd) <= instant;
+    card.classList.toggle('is-past', past);
+    const status = card.querySelector('.schedule-past-label');
+    if (status) status.hidden = !past;
+  }
+  const marker = content.querySelector('.schedule-now-marker');
+  if (!marker) return;
+  marker.hidden = marker.dataset.date !== now.slice(0, 10);
+  if (marker.hidden) return;
+  const time = now.slice(11, 16);
+  marker.dateTime = `${marker.dataset.date}T${time}+08:00`;
+  marker.firstElementChild.textContent = `现在 ${time}`;
+  marker.style.top = `${minutes(time) * pixelsPerMinute}px`;
+  if (state.locateNow && marker.isConnected) {
+    const scroll = marker.closest('.schedule-scroll');
+    scroll.scrollTop += marker.getBoundingClientRect().top - scroll.getBoundingClientRect().top - scroll.clientHeight * .35;
+    state.locateNow = false;
+  }
+}
+
+function renderSchedule({ schedule: payload, activities, personalEvents, scheduleError, eventsError, unavailableSources = [] }, ui, state) {
   const courses = scheduleData(payload);
   const dates = weekDates(payload.week);
   const byId = new Map(activities.map(activity => [activity.id, { ...activity, kind: 'activity' }]));
@@ -505,9 +550,10 @@ function renderSchedule({ schedule: payload, activities, personalEvents, schedul
   calendar.append(summary);
   const warnings = [
     scheduleError && '课表暂不可用。',
-    restricted ? '当前校园身份无法查看校园活动。' : activityError && '校园活动暂不可用。',
-    registrationError && '暂时无法同步报名状态。',
-    eventsError ? '暂时无法读取自定义事件和教室预约。' : classroomUnavailable && '教室服务暂不可用，显示上次确认的预约。',
+    unavailableSources.includes('club') && '暂时无法同步已报名的校园活动。',
+    eventsError && '暂时无法读取已报名活动、预约、还书提醒和自定义事件。',
+    ...unavailableSources.map(source => ({classroom: '教室', gym: '体育场馆', library: '图书馆'})[source])
+      .filter(Boolean).map(name => `${name}服务暂不可用，当前显示上次确认的记录。`),
   ].filter(Boolean);
   if (warnings.length) calendar.append(element('p', 'dialog-intro', warnings.join('')));
   const conflicts = element('p', 'schedule-conflicts');
@@ -517,6 +563,13 @@ function renderSchedule({ schedule: payload, activities, personalEvents, schedul
   const week = weekLabel(payload.week);
   const renderCard = entry => {
     const card = calendarCard(entry, teaching, openActivity, editEvent);
+    const end = (entry.ends_at || `${entry.end_date}T${entry.end_time || '24:00'}`).replace(' ', 'T');
+    card.dataset.scheduleEnd = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/.test(end) ? end : end + '+08:00');
+    if (entry.registration?.state !== 'completed') {
+      const status = element('span', 'schedule-past-label', entry.kind === 'loan_due' ? '已到期' : '已结束');
+      status.hidden = true;
+      card.append(status);
+    }
     if (entry.conflict) {
       card.classList.add('schedule-course-conflict');
       card.append(element('span', 'schedule-conflict-badge', '时间冲突'));
@@ -540,10 +593,13 @@ function renderSchedule({ schedule: payload, activities, personalEvents, schedul
     detail.replaceChildren();
     if (!activity) return;
     const list = element('ul', 'panel-list');
-    list.append(renderCampusActivity(activity, ui, { registrationError }));
-    const catalog = button('在校园活动中查看', 'link-button schedule-activity-catalog', () => ui.openActivity(activity.id));
-    catalog.dataset.focusKey = 'schedule-activity-catalog';
-    detail.append(closeDetail, list, catalog);
+    list.append(renderCampusActivity(activity, ui));
+    detail.append(closeDetail, list);
+    if (activity.registration?.state !== 'completed') {
+      const catalog = button('在校园活动中查看', 'link-button schedule-activity-catalog', () => ui.openActivity(activity.id));
+      catalog.dataset.focusKey = 'schedule-activity-catalog';
+      detail.append(catalog);
+    }
   }
   function openActivity(id) {
     state.activityId = id;
@@ -575,11 +631,14 @@ function renderSchedule({ schedule: payload, activities, personalEvents, schedul
     const uniqueCount = (rows, kind) => new Set(rows.filter(entry => entry.kind === kind).map(entry => entry.id)).size;
     const courseCount = !state.showCourses ? `${courseLabel}已隐藏`
       : payload.staff_verified === false ? '核验工号后可查看授课安排'
-      : payload.student_verified === false ? '核验学号后可查看课表'
       : `${shown.filter(entry => entry.kind === 'course').length} 项${courseLabel}`;
     title.textContent = wholeWeek ? week : `${week} · ${dayLabel(state.day, dates[state.day])}`;
-    count.textContent = `${courseCount} · ${uniqueCount(shown, 'activity')} 项已报名活动 · ` +
-      `${uniqueCount(shown, 'classroom')} 项教室预约 · ${uniqueCount(shown, 'custom')} 项自定义事件`;
+    const counts = [courseCount, `${uniqueCount(shown, 'activity')} 项已报名活动`];
+    for (const [kind, label] of Object.entries(eventLabels)) {
+      const total = uniqueCount(shown, kind);
+      if (total) counts.push(`${total} 项${label}`);
+    }
+    count.textContent = counts.join(' · ');
     const overlapping = (wholeWeek ? entriesByDay.flat() : entriesByDay[state.day]).filter(entry => entry.conflict);
     conflicts.hidden = overlapping.length === 0;
     const hiddenCourses = !state.showCourses && overlapping.some(entry => entry.kind === 'course');
@@ -603,14 +662,19 @@ function renderSchedule({ schedule: payload, activities, personalEvents, schedul
       if (shown.length) {
         scroll.append(weekView(visible, dates, week, state.day, openDay, renderCard));
       }
+    } else if (state.scale === 2 && (shown.length || dates[state.day] === beijingNow().toISOString().slice(0, 10))) {
+      if (!shown.length) scroll.append(element('p', 'schedule-empty-day', '当天没有日程。'));
+      scroll.append(hourView(shown, renderCard, dates[state.day]));
     } else if (shown.length) {
-      scroll.append(state.scale === 1 ? dayView(shown, renderCard) : hourView(shown, renderCard));
+      scroll.append(dayView(shown, renderCard));
     }
     stage.replaceChildren(scroll.childElementCount ? scroll : element('p', 'dialog-intro', '这段时间没有日程。'));
     renderDetail();
+    updateScheduleClock(calendar, state);
   };
   daySelect.addEventListener('change', () => {
     state.day = Number(daySelect.value);
+    state.locateNow = false;
     state.activityId = null;
     state.renderView();
   });
@@ -620,15 +684,16 @@ function renderSchedule({ schedule: payload, activities, personalEvents, schedul
 
 export const schedulePanel = {
   title: '个人日程',
-  intro: '课程、已报名活动、教室预约和自定义事件按北京时间排列。',
+  intro: '课程、已报名活动、教室和场馆预约按北京时间排列，借阅的图书会在应还时刻显示提醒。',
   controls: scheduleControls,
+  update: updateScheduleClock,
   poll: 15_000,
   campusActivities: true,
   async load(request, { week, role }, signal) {
     const emptySchedule = { source: 'minta_simulation', week, audience: role, items: [] };
     const [start] = weekDates(week);
     const [end] = weekDates(week + 1);
-    const [schedule, activities, events] = await Promise.allSettled([
+    const [schedule, events] = await Promise.allSettled([
       (isTeachingWeek(week)
         ? request(`/v1/minta/schedule?${new URLSearchParams({ week })}`, { signal })
         : Promise.resolve(emptySchedule)).then(data => {
@@ -636,26 +701,35 @@ export const schedulePanel = {
         scheduleData(data);
         return data;
       }),
-      loadCampusActivities(request, signal),
       request(`${eventsPath}?${new URLSearchParams({ start, end })}`, { signal }).then(data => {
         if (!Array.isArray(data?.items)) throw new Error('个人日程返回了无法读取的结果。');
         return data;
       }),
     ]);
-    const signInError = [schedule, activities, events].find(result => result.reason?.status === 401);
+    const signInError = [schedule, events].find(result => result.reason?.status === 401);
     if (signInError) throw signInError.reason;
-    if ([schedule, activities, events].every(result => result.status === 'rejected')) throw events.reason;
+    if (schedule.status === 'rejected' && events.status === 'rejected') throw events.reason;
+    const entries = (events.value?.items || []).map(scheduledActivity).filter(event => event.end_time);
+    let activities = entries.filter(item => item.kind === 'activity');
+    const unavailable = events.value?.unavailable_sources || (events.value?.classroom_unavailable ? ['classroom'] : []);
+    // Older running servers return only classrooms and custom events from this endpoint.
+    if (events.value && !Array.isArray(events.value.unavailable_sources)) {
+      try {
+        const previous = await loadCampusActivities(request, signal);
+        activities = previous.activities.filter(item => item.registration?.state === 'active');
+        if (previous.activityError || previous.registrationError) unavailable.push('club');
+      } catch (error) {
+        if (error.status === 401 || signal?.aborted) throw error;
+        unavailable.push('club');
+      }
+    }
     return {
       schedule: schedule.value || emptySchedule,
-      activityError: activities.status === 'rejected' || activities.value.activityError,
-      registrationError: activities.value?.registrationError,
-      restricted: activities.value?.restricted,
-      activities: (activities.value?.activities || []).filter(activity => activity.registration?.state === 'active'),
+      activities,
       scheduleError: schedule.status === 'rejected',
-      personalEvents: (events.value?.items || []).filter(item => Object.hasOwn(eventLabels, item.kind))
-        .map(scheduledActivity).filter(event => event.end_time),
+      personalEvents: entries.filter(item => Object.hasOwn(eventLabels, item.kind)),
       eventsError: events.status === 'rejected',
-      classroomUnavailable: events.value?.classroom_unavailable,
+      unavailableSources: unavailable,
     };
   },
   render: renderSchedule,

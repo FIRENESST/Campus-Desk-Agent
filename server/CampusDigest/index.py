@@ -25,7 +25,11 @@ ARTICLE_CHALLENGE = re.compile(r"访问过于频繁|操作频繁|环境异常|�
 _BEIJING_TIME = timezone(timedelta(hours=8))
 _ORDER = "published_on DESC, published_at DESC, id"
 _RELEVANCE_CANDIDATES = 64
-_PUBLIC_COLUMNS = "id,source,title,publisher,published_on,published_at,url,source_id,excerpt,registration_deadline"
+_PUBLIC_COLUMNS = ("id,source,title,publisher,published_on,published_at,url,source_id,"
+                   "CASE WHEN source='wechat' AND wechat_error(excerpt) THEN '' ELSE excerpt END AS excerpt,registration_deadline")
+_SEARCH_TEXT = ("CASE WHEN source='wechat' AND wechat_error(excerpt) THEN normalize_title(title || ' ' || publisher) "
+                "ELSE search_text END")
+_VALID_BODY = "NOT wechat_error(content)"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS digest_revision (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -70,6 +74,17 @@ def _account_id(name):
 
 def _text(value, length):
     return " ".join(value.split())[:length] if isinstance(value, str) else ""
+
+
+def _wechat_error(text):
+    if not isinstance(text, str) or not text.lstrip().startswith("{") or '"errCode"' not in text:
+        return False
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    code = payload.get("errCode") if isinstance(payload, dict) else None
+    return type(code) is int and code != 0
 
 
 def _published_on(value):
@@ -193,7 +208,8 @@ def _item(raw, *, official, publication_times=None):
             published_at = publication_times.get((source_id, title)) or publication_times.get((source_id, ""))
     published_at = published_at or _published_at(raw.get("published_at") or published)
     published_on = published_at[:10] if published_at else _published_on(published)
-    excerpt = _text(raw.get("digest") if official else raw.get("excerpt"), 440)
+    original = raw.get("digest") if official else raw.get("excerpt")
+    excerpt = "" if is_wechat and _wechat_error(original) else _text(original, 440)
     insight = raw.get("insight")
     deadline = _text(insight.get("截止"), 120) if isinstance(insight, dict) else ""
     item = {
@@ -210,6 +226,8 @@ def _item(raw, *, official, publication_times=None):
 
 def _merged_item(current, incoming, live):
     item = dict(current)
+    if item["source"] == "wechat" and _wechat_error(item["excerpt"]):
+        item["excerpt"] = ""
     for field in ("publisher", "url", "source_id", "excerpt"):
         if incoming[field] and not item[field]:
             item[field] = incoming[field]
@@ -321,14 +339,15 @@ def _save_bodies(db, records):
         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM digest_item WHERE id=? AND source='wechat')
         ON CONFLICT(article_id) DO UPDATE SET content=excluded.content,search_body=excluded.search_body,
             content_source=excluded.content_source,canonical_url=COALESCE(excluded.canonical_url,digest_wechat_body.canonical_url)
-        WHERE length(excluded.content)>length(digest_wechat_body.content)
+        WHERE wechat_error(digest_wechat_body.content) OR length(excluded.content)>length(digest_wechat_body.content)
            OR (excluded.content_source<>'collected_article' AND excluded.content<>digest_wechat_body.content)
-    """, ((key, content, _normalize(content), source, url, key) for key, content, source, url in records))
+    """, ((key, content, _normalize(content), source, url, key) for key, content, source, url in records
+          if not _wechat_error(content)))
 
 
 def is_article_placeholder(text, title, publisher):
     cleaned = text.strip(" 。！")
-    return (not cleaned or cleaned in UNAVAILABLE_ARTICLE or cleaned in {title, publisher, f"{title} {publisher}"}
+    return (not cleaned or _wechat_error(cleaned) or cleaned in UNAVAILABLE_ARTICLE or cleaned in {title, publisher, f"{title} {publisher}"}
             or len(cleaned) < 80 and bool(ARTICLE_CHALLENGE.search(cleaned)))
 
 
@@ -410,6 +429,8 @@ class DigestIndex:
             db.execute("CREATE INDEX IF NOT EXISTS digest_wechat_by_publisher ON digest_item(publisher) WHERE source='wechat'")
             revision = db.execute("SELECT version FROM digest_revision WHERE singleton=1").fetchone()
             self._version = revision["version"] if revision else 0
+            if directory is None and revision is None:
+                self._version = _revision(db, None, "")
 
     def _connect(self):
         database = f"{self.path.resolve().as_uri()}?mode=ro" if self.read_only else self.path
@@ -417,6 +438,7 @@ class DigestIndex:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.create_function("normalize_title", 1, _normalize, deterministic=True)
+        db.create_function("wechat_error", 1, _wechat_error, deterministic=True)
         db.create_function("article_url_key", 1, _url_key, deterministic=True)
         db.create_function("wechat_account_id", 1, _account_id, deterministic=True)
         return db
@@ -452,6 +474,8 @@ class DigestIndex:
         """Import or enrich entries from the report package without discarding polled entries."""
         if self.read_only:
             return False
+        if self.directory is None:
+            return True
         try:
             with self._changed, closing(self._connect()) as db, db:
                 previous = db.execute("SELECT * FROM digest_revision WHERE singleton=1").fetchone()
@@ -537,7 +561,7 @@ class DigestIndex:
 
     def article_body(self, article_id):
         with closing(self._connect()) as db:
-            row = db.execute("SELECT content,content_source,canonical_url AS url FROM digest_wechat_body WHERE article_id=?",
+            row = db.execute(f"SELECT content,content_source,canonical_url AS url FROM digest_wechat_body WHERE article_id=? AND {_VALID_BODY}",
                              (article_id,)).fetchone()
             return dict(row) if row else None
 
@@ -549,7 +573,7 @@ class DigestIndex:
         with closing(self._connect()) as db:
             return db.execute(f"""
                 SELECT id,url FROM digest_item WHERE source='wechat' AND url LIKE 'https://mp.weixin.qq.com/%'
-                AND NOT EXISTS (SELECT 1 FROM digest_wechat_body WHERE article_id=id) ORDER BY {_ORDER}
+                AND NOT EXISTS (SELECT 1 FROM digest_wechat_body WHERE article_id=id AND {_VALID_BODY}) ORDER BY {_ORDER}
             """).fetchall()
 
     def read(self, *, query=None, source="all", days=30, limit=6, account="", title="", url="", body="", offset=0,
@@ -591,23 +615,23 @@ class DigestIndex:
             body_terms = tuple(dict.fromkeys(_normalize(body).split()))
             for term in terms:
                 if source == "wechat":
-                    conditions.append("(instr(search_text,?)>0 OR instr(search_body,?)>0)")
+                    conditions.append(f"(instr({_SEARCH_TEXT},?)>0 OR instr(search_body,?)>0)")
                     params.extend((term, term))
                 else:
-                    conditions.append("instr(search_text,?)>0")
+                    conditions.append(f"instr({_SEARCH_TEXT},?)>0")
                     params.append(term)
             for term in body_terms:
                 conditions.append("instr(search_body,?)>0")
                 params.append(term)
             relation = "digest_item"
             if source == "wechat":
-                relation += " LEFT JOIN digest_wechat_body ON id=article_id"
+                relation += f" LEFT JOIN digest_wechat_body ON id=article_id AND {_VALID_BODY}"
             where = " WHERE " + " AND ".join(conditions) if conditions else ""
             order = _ORDER
             if relevance and terms:
                 db.create_function("digest_relevance", 2, lambda title, text: _search_relevance(title, text, terms),
                                    deterministic=True)
-                order = f"digest_relevance(title,search_text) DESC,{order}"
+                order = f"digest_relevance(title,{_SEARCH_TEXT}) DESC,{order}"
                 if not followed:
                     candidates = f"SELECT id FROM {relation}{where} ORDER BY {_ORDER} LIMIT ?"
                     where = f" WHERE id IN ({candidates})"
@@ -627,9 +651,9 @@ class DigestIndex:
                     ORDER BY {order} LIMIT ? OFFSET ?
                 """, (*follow_params, *params, limit + 1, offset)).fetchall()
                 if terms or body_terms:
-                    indexed, total = db.execute("""
+                    indexed, total = db.execute(f"""
                         SELECT (SELECT count(*) FROM digest_wechat_body
-                                CROSS JOIN digest_item ON id=article_id WHERE source='wechat'),
+                                CROSS JOIN digest_item ON id=article_id WHERE source='wechat' AND {_VALID_BODY}),
                                (SELECT count(*) FROM digest_item WHERE source='wechat')
                     """).fetchone()
                     result["body_coverage"] = {"indexed": indexed, "total": total}

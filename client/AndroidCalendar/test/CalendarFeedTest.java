@@ -20,6 +20,9 @@ public final class CalendarFeedTest {
         check("A101".equals(lesson.location) && "课程".equals(lesson.category));
         check(lesson.start == Instant.parse("2026-11-16T00:00:00Z").toEpochMilli());
         check(lesson.end == Instant.parse("2026-11-16T01:40:00Z").toEpochMilli());
+        check(!lesson.transparent);
+        String reminder = EVENT.replace("END:VEVENT", "TRANSP:TRANSPARENT\r\nEND:VEVENT");
+        check(CalendarFeed.parse(START + reminder + END).get(lesson.uid).transparent);
         check(CalendarFeed.parse(START + END).isEmpty());
         invalid(() -> CalendarFeed.parse(START + EVENT));
         invalid(() -> CalendarFeed.parse(START + EVENT + EVENT + END));

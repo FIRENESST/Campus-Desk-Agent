@@ -114,6 +114,7 @@ class Settings:
     todo_client_secret: str = field(default="", repr=False)
     todo_redirect_uri: str = ""
     todo_token_key: str = field(default="", repr=False)
+    demo_login_enabled: bool = True
 
     @property
     def selected_sso_protocol(self):
@@ -238,6 +239,7 @@ class Settings:
             public_url=os.getenv("CLOUD_PUBLIC_URL", DEFAULT_PUBLIC_URL).rstrip("/"),
             development=flag("CLOUD_DEVELOPMENT", False),
             require_verified_email=flag("CLOUD_REQUIRE_VERIFIED_EMAIL", True),
+            demo_login_enabled=flag("CLOUD_DEMO_LOGIN_ENABLED", True),
             workers=int(os.getenv("CLOUD_WORKERS", "2")),
             pool_size=int(os.getenv("CLOUD_DB_POOL_SIZE", "12")),
             max_instances=int(os.getenv("CLOUD_MAX_INSTANCES", "10")),

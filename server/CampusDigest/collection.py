@@ -20,8 +20,9 @@ _SUFFIX = re.compile(r"/list(?:[0-9]+)?\.(?:htm|html)$", re.I)
 
 
 class ListLinks(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, titles=False):
         super().__init__(convert_charrefs=True)
+        self.titles = titles
         self.href = None
         self.label = ""
         self.links = []
@@ -30,7 +31,8 @@ class ListLinks(HTMLParser):
         if tag == "a":
             attrs = dict(attrs)
             self.href = attrs.get("href")
-            self.label = " ".join(attrs.get(name, "") or "" for name in ("rel", "class", "title", "aria-label"))
+            self.caption = attrs.get("title") or attrs.get("aria-label") or ""
+            self.label = "" if self.titles else " ".join(attrs.get(name, "") or "" for name in ("rel", "class", "title", "aria-label"))
 
     def handle_data(self, data):
         if self.href:
@@ -38,7 +40,7 @@ class ListLinks(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag == "a" and self.href:
-            self.links.append((self.href, self.label.strip()))
+            self.links.append((self.href, self.caption if self.titles and self.caption else self.label.strip()))
             self.href = None
 
 

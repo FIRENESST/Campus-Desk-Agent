@@ -31,19 +31,41 @@ LISTENER_COMMAND = (
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_start_reports_this_attempts_port_or_instance_conflict(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(closing(ControlStore(directory)))
+        command = (sys.executable, "-B", "-c",
+                   "from pathlib import Path; print(Path('error.txt').read_text()); raise SystemExit(3)")
+        services = {name: Service(name, directory, command, listener=True)
+                    for name in ("rag-query", "campus-rumor")}
+        supervisor = self.enterContext(closing(Supervisor(store, ROOT, services=services)))
+        cases = (
+            ("rag-query", "[Errno 10048] error while attempting to bind on address ('127.0.0.1', 8002)",
+             "端口 8002 已被占用"),
+            ("campus-rumor", "filelock._error.Timeout: The file lock 'data/.instance.lock' could not be acquired.",
+             "同一数据目录"),
+        )
+        for name, line, hint in cases:
+            with self.subTest(service=name):
+                marker = directory / "error.txt"
+                marker.write_text(line, encoding="ascii")
+                with self.assertRaises(RuntimeError) as failure:
+                    supervisor.start("developer", name)
+                self.assertIn(hint, str(failure.exception))
+                self.assertIn(str(supervisor.log_path(name)), str(failure.exception))
+
+                marker.write_text("A different startup failure", encoding="ascii")
+                with self.assertRaisesRegex(RuntimeError, "退出码 3") as retry:
+                    supervisor.start("developer", name)
+                self.assertNotIn(hint, str(retry.exception))
+
     @patch.dict(os.environ, {"CAMPUS_DIGEST_DIR": "", "CAMPUS_RUMOR_DIR": "", "CAMPUS_RUMOR_PYTHON": ""})
     def test_package_registration_can_use_local_deliveries_and_digest_cache(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "Desktop" / "Projects" / "Campus"
         initial = project_services(root)
-        self.assertEqual(initial["campus-digest"].argv[-1], "--cached")
+        self.assertEqual(initial["campus-digest"].argv[-1], "--builtin")
         self.assertFalse(initial["campus-rumor"].start_all)
         self.assertFalse(initial["campus-digest"].start_all)
-
-        for marker in (root / "server/MainAgent/.venv/Scripts/python.exe",
-                       root / "DataBase/CampusDigest/digest.sqlite3"):
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.touch()
-        self.assertTrue(project_services(root)["campus-digest"].start_all)
 
         digest = root / "server" / "CampusDigest" / ".runtime" / "delivery"
         rumor = root / "server" / "CampusRumor" / ".runtime" / "delivery"
@@ -53,6 +75,7 @@ class SupervisorTests(unittest.TestCase):
             marker.touch()
 
         restored = project_services(root)
+        self.assertTrue(restored["campus-digest"].start_all)
         self.assertEqual(Path(restored["campus-digest"].argv[-1]), digest)
         self.assertEqual(Path(restored["campus-rumor"].argv[-1]), rumor)
         self.assertTrue(restored["campus-rumor"].start_all)

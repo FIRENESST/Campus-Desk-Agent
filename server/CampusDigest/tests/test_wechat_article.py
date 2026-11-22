@@ -60,6 +60,29 @@ class ArticleReaderTests(unittest.TestCase):
         self.assertEqual((article["url"], article["published_on"]), (self.url, "2026-11-14"))
         self.assertNotIn("reviewId", repr(article))
 
+    def test_weread_error_keeps_article_metadata_out_of_body_search_and_read(self):
+        upstream_error = json.dumps({"errCode": -2012, "errMsg": "登录超时", "errLog": "fixture"}, ensure_ascii=False)
+        reader, (article_id,) = self.reader({**self.article, "digest": upstream_error})
+        index = reader.index
+        self.assertEqual(index.wechat_article(article_id)["excerpt"], "")
+        # Exercise an older cache that had accepted the response as both a summary and a complete article.
+        with index._connect() as db:
+            db.execute("UPDATE digest_item SET excerpt=?,search_text=? WHERE id=?",
+                       (upstream_error, "讲座安排 中传学生会 " + upstream_error.casefold(), article_id))
+            db.execute("INSERT INTO digest_wechat_body VALUES (?,?,?,?,?)",
+                       (article_id, " \n" + upstream_error, upstream_error.casefold(), "collected_article", None))
+        db.close()
+        cached = DigestIndex(self.directory, index.path, None, read_only=True)
+        found = cached.read(query="讲座安排", source="wechat", days=0)
+        self.assertEqual((found["items"][0]["publisher"], found["items"][0]["excerpt"]), ("中传学生会", ""))
+        self.assertEqual(found["body_coverage"], {"indexed": 0, "total": 1})
+        self.assertEqual(cached.read(query="登录超时", source="all", days=0)["items"], [])
+        self.assertEqual(cached.read(query="", body="登录超时", source="wechat", days=0)["items"], [])
+        page = WeChatArticles(cached, lambda: ()).read(article_id, 0)
+        self.assertEqual((page["state"], page["content"]), ("unavailable", ""))
+        index.save_article_body(article_id, "周五报告厅见。", "collected_article", None)
+        self.assertEqual(cached.article_body(article_id)["content"], "周五报告厅见。")
+
     def test_reuses_only_matching_collected_text_and_reports_an_expired_login(self):
         cache = self.directory / "data" / "weread_items.json"
         cache.parent.mkdir()

@@ -83,7 +83,7 @@ class CampusProfiles:
         return "ready"
 
     async def require_ready(self, principal, *, load_optional=False):
-        if not self.required and not load_optional:
+        if getattr(principal, "is_demo", False) or (not self.required and not load_optional):
             return None
         _, identity = await self._load(principal)
         status = self._status(identity)
@@ -94,19 +94,22 @@ class CampusProfiles:
 
     async def account(self, principal):
         user, identity = await self._load(principal)
-        status = self._status(identity) if self.required else "ready"
-        return {**user_view(user), "campus_status": status, "full_name": identity["full_name"] if identity else None}
+        status = self._status(identity) if self.required and not principal.is_demo else "ready"
+        account = user_view(user)
+        if principal.is_demo:
+            account["email"] = None
+        return {**account, "campus_status": status, "full_name": identity["full_name"] if identity else None}
 
     async def profile(self, principal):
         user, identity = await self._load(principal)
         data = {field: identity[field] for field in PROFILE_FIELDS} if identity and identity["full_name"] else None
-        status = self._status(identity)
+        status = "ready" if principal.is_demo else self._status(identity)
         verified_number = identity.get("verified_campus_number") if identity else None
         if data and verified_number:
             data["campus_number"] = verified_number
         return {"campus_status": status, "display_name": user["display_name"], "role": user["role"], "profile": data,
                 "verified_campus_number": verified_number,
-                "reviewed": status == "ready" and bool(identity["reviewed_at"]), "grades": GRADES}
+                "reviewed": bool(identity and status == "ready" and identity["reviewed_at"]), "grades": GRADES}
 
     async def save(self, principal, data):
         _, identity = await self._load(principal)

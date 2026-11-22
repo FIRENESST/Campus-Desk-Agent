@@ -33,7 +33,7 @@ from ..campus_cluster.subskills.walking_routes import walking_places
 from ..llm_server import connect_llm_server
 from ..teacher_credentials import TeacherCredentialClient
 from .auth import AuthService
-from .calendar_sync import CalendarSubscriptions, SubscriptionInput, calendar_document, personal_calendar
+from .calendar_sync import CalendarSubscriptions, SubscriptionInput, calendar_document, personal_calendar, personal_entries
 from .campus_access import CampusAccess
 from .campus_photos import MAX_PHOTO_UPLOAD, CampusPhotos, check_place, page_offset
 from .campus_profiles import GRADES, CampusProfiles, ProfileInput
@@ -44,7 +44,7 @@ from .errors import ServiceError, not_found, unauthorized
 from .mail import DisabledMailer, SMTPMailer
 from .microsoft_graph import MicrosoftGraph
 from .microsoft_todo import AuthorizationFinish, MicrosoftTodo
-from .personal_schedule import EventUpdate, NewEvent, PersonalEvents, calendar_window, classroom_event
+from .personal_schedule import EventUpdate, NewEvent, PersonalEvents, calendar_window
 from .wechat_following import WeChatFollowInput, change_wechat_follow, following_feed
 from .minta_clubs import ClubCommand, PurgeArchive, PurgeArchives, change_club, change_club_archive, list_clubs, purge_club_archives
 from .minta_chat import CampusChat
@@ -421,11 +421,15 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
         provider = request.app.state.sso.provider
         if provider:
             items.append({"id": "campus", "type": provider.protocol, "name": "校园统一认证"})
+        if request.app.state.config.demo_login_enabled:
+            items.append({"id": "demo", "type": "demo", "name": "一键体验"})
         return JSON({"providers": items, "supported_sso_protocols": ["oidc", "cas", "saml2"]})
 
     async def sso_start(request):
         data = await body(request, SSOStart)
         who = await principal(request, onboarding=True) if data.mode == "link" else None
+        if who is not None:
+            who.require_member()
         sso = request.app.state.sso
         result, browser = await sso.start(data.mode, data.code_challenge, client_ip(request), who, data.current_password,
                                           website_origin=data.website_origin)
@@ -500,6 +504,10 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
             remember_me=data.remember_me,
         ))
 
+    async def demo_login(request):
+        await body(request, Input)
+        return JSON(await request.app.state.auth.demo_login(client_ip(request), request.headers.get("user-agent", "")))
+
     async def refresh(request):
         data = await body(request, Refresh)
         return JSON(await request.app.state.auth.refresh(data.refresh_token, client_ip(request)))
@@ -538,6 +546,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
         profiles = request.app.state.profiles
         if request.method == "GET":
             return JSON(await profiles.profile(who))
+        who.require_member()
         await request.app.state.auth.rate_limit("profile.update", str(who.user_id), 30, 900)
         return JSON(await profiles.save(who, await body(request, ProfileInput)))
 
@@ -594,7 +603,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
             if len(params.multi_items()) != len(params) or len(page) > 5 or not (page.isascii() and page.isdecimal()):
                 raise ServiceError(422, "invalid_query", "馆藏查询的参数或页码无效")
             try:
-                query = LibraryCatalogQuery.model_validate({**values, "page": int(page)})
+                query = LibraryCatalogQuery.model_validate_strings({**values, "page": page})
             except ValidationError:
                 raise ServiceError(422, "invalid_query", "馆藏查询的参数或页码无效") from None
         elif service == "gym" and params:
@@ -636,7 +645,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
     async def campus_service_access(request):
         who = await principal(request, onboarding=True)
         service = request.path_params.get("service")
-        headers = {}
+        headers = {"X-Campus-Account-Type": "demo"} if who.is_demo else {}
         if service == "schedule":
             number = await request.app.state.campus_access.schedule_number(who)
             headers["X-Campus-Schedule-Role"] = who.role.value
@@ -663,11 +672,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
             await state.auth.rate_limit("calendar.event_write", str(who.user_id), 30, 60)
             return JSON(await events.create(who.user_id, await body(request, NewEvent)), status_code=201)
         window = calendar_window(request.query_params)
-        custom, (classroom, verified) = await asyncio.gather(
-            events.list(who.user_id, window), state.campus_ops.classroom_calendar(who, window),
-        )
-        return JSON({"items": custom + list(map(classroom_event, classroom)), "classroom_unavailable": not verified},
-                    headers={"Cache-Control": "no-store"})
+        return JSON(await personal_entries(who, state.campus_ops, window), headers={"Cache-Control": "no-store"})
 
     async def change_calendar_event(request):
         who = await principal(request)
@@ -689,6 +694,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
         state = request.app.state
         subscriptions = state.calendar_subscriptions
         if request.method == "POST":
+            who.require_member()
             data = await body(request, SubscriptionInput)
             await state.auth.rate_limit("calendar.create", str(who.user_id), 10, 60)
             return JSON(await subscriptions.create(who.user_id, data.label), status_code=201)
@@ -735,7 +741,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
     async def microsoft_todo_status(request):
         who = await principal(request, onboarding=True)
         todo = request.app.state.microsoft_todo
-        if not todo:
+        if not todo or who.is_demo:
             return JSON({"configured": False, "connection": None})
         data = await todo.status(who.user_id)
         data["redirect_uri"] = todo.settings.todo_redirect_uri
@@ -744,6 +750,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
     async def microsoft_todo_command(request):
         state = request.app.state
         who = await principal(request, onboarding=request.method == "DELETE")
+        who.require_member()
         todo = state.microsoft_todo
         if not todo:
             raise ServiceError(503, "todo_unconfigured", "Microsoft To Do 尚未完成服务配置")
@@ -777,6 +784,8 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
 
     async def minta_clubs(request):
         who = await principal(request, onboarding=True)
+        if request.method == "POST":
+            who.require_member()
         ops = request.app.state.campus_ops
         viewer = await ops.viewer(who, "club")
         if request.method == "GET":
@@ -794,12 +803,14 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
 
     async def password_change_request(request):
         who = await principal(request, onboarding=True)
+        who.require_member()
         data = await body(request, PasswordChangeRequest)
         await request.app.state.auth.request_password_change(who, data.old_password, client_ip(request))
         return JSON(ACCEPTED, status_code=202)
 
     async def change_password(request):
         who = await principal(request, onboarding=True)
+        who.require_member()
         data = await body(request, PasswordChange)
         await request.app.state.auth.rate_limit("change.user", str(who.user_id), 10, 900)
         await request.app.state.auth.change_password(who, data.old_password, data.new_password, data.token)
@@ -882,6 +893,8 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
     async def submit(request):
         who = await principal(request)
         data = await body(request, Turn)
+        if who.is_demo:
+            await request.app.state.auth.rate_limit("demo.turn", str(who.user_id), 40, 600)
         return JSON(await request.app.state.store.begin_turn(
             who.user_id, uuid_arg(request.path_params["conversation_id"]), data.query, data.targets,
             idempotency_key(request), session_id=who.session_id), status_code=202)
@@ -897,6 +910,8 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
     async def retry_turn(request):
         who = await principal(request)
         data = await body(request, RetryTurn)
+        if who.is_demo:
+            await request.app.state.auth.rate_limit("demo.turn", str(who.user_id), 40, 600)
         return JSON(await request.app.state.store.retry_turn(
             who.user_id, uuid_arg(request.path_params["run_id"]), data.attempt, idempotency_key(request),
             session_id=who.session_id,
@@ -972,6 +987,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
             if fields and (len(fields) != 1 or fields[0][0] != "offset"):
                 raise ServiceError(422, "invalid_photo_page", "分页参数无效")
             return JSON(await photos.gallery(place, page_offset(fields[0][1]) if fields else 0))
+        who.require_member()
         if fields or request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/octet-stream":
             raise ServiceError(415, "invalid_photo_upload", "请直接上传照片文件")
         key = idempotency_key(request)
@@ -1005,6 +1021,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
         Route("/v1/auth/identities/{identity_id}", unlink_identity, methods=["DELETE"]),
         Route("/v1/auth/register", register, methods=["POST"]),
         Route("/v1/auth/login", login, methods=["POST"]),
+        Route("/v1/auth/demo", demo_login, methods=["POST"]),
         Route("/v1/auth/refresh", refresh, methods=["POST"]),
         Route("/v1/auth/remember", remember, methods=["POST"]),
         Route("/v1/auth/verification/request", verification_request, methods=["POST"]),

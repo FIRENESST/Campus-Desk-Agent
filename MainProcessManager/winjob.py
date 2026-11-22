@@ -197,10 +197,11 @@ def _attributes(input_handle, log_handle, job_handle):
 
 
 class ProcessJob:
-    def __init__(self, job_handle, process_handle, pid):
+    def __init__(self, job_handle, process_handle, pid, log_start):
         self._job = job_handle
         self._process = process_handle
         self.pid = pid
+        self.log_start = log_start
         self._finalizer = finalize(self, _close_job_handles, job_handle, process_handle)
 
     @classmethod
@@ -215,6 +216,7 @@ class ProcessJob:
             environment = ct.create_unicode_buffer("\0".join(f"{key}={env[key]}" for key in sorted(env, key=str.upper)) + "\0\0")
             info = ProcessInformation()
             with open(os.devnull, "rb") as stdin, log_path.open("ab", buffering=0) as output:
+                log_start = output.tell()
                 input_handle = msvcrt.get_osfhandle(stdin.fileno())
                 log_handle = msvcrt.get_osfhandle(output.fileno())
                 os.set_handle_inheritable(input_handle, True)
@@ -230,7 +232,7 @@ class ProcessJob:
                     _check(create_process(argv[0], command, None, None, True, flags, environment, str(cwd),
                                           ct.byref(startup), ct.byref(info)))
             _winapi.CloseHandle(info.hThread)
-            return cls(job_handle, info.hProcess, info.dwProcessId)
+            return cls(job_handle, info.hProcess, info.dwProcessId, log_start)
         except BaseException:
             _winapi.CloseHandle(job_handle)
             raise

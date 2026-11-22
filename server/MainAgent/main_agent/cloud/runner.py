@@ -14,7 +14,7 @@ from ..campus_cluster import (
     AgentId, AgentProfile, ClusterRequest, LLMRouter, ReliableAgentBackend, Router, RoutingFeedback, RumorVerdict,
     SkillRegistry, Status, build_campus_cluster,
 )
-from ..campus_cluster.action_plan import CAMPUS_ACTION_CONFIRMATION, CAMPUS_ACTION_DETAILS, CampusActionPlan
+from ..campus_cluster.action_plan import BOOKING_CONFIRMATIONS, CAMPUS_ACTION_CONFIRMATION, CAMPUS_ACTION_DETAILS, CampusActionPlan
 from ..campus_cluster.agents.rumor_assessment import (
     PROFILE as RUMOR_ASSESSMENT_PROFILE, RUMOR_VERDICT_RULE, RumorVerdictCheck, parse_rumor_verdict,
 )
@@ -24,13 +24,15 @@ from ..campus_cluster.capabilities import default_skill_registries, describe_cap
 from ..campus_cluster.coordinator import StepActivity
 from ..campus_cluster.contracts import aggregate_status
 from ..campus_cluster.continuity import (
-    CONVERSATION_CONTINUITY, SUPPORT_RESPONSE, recent_explicit_risk, resolved_query_message,
+    CONVERSATION_CONTINUITY, SUPPORT_RESPONSE, campus_clock_message, recent_explicit_risk, resolved_query_message,
 )
-from ..campus_cluster.routing import asks_how_to_verify_notice, priority_campus_role, reports_campus_threat
+from ..campus_cluster.routing import (
+    asks_how_to_verify_notice, priority_campus_role, reports_campus_threat,
+)
 from ..campus_cluster.subskills.campus_digest import CAMPUS_DIGEST
 from ..campus_cluster.subskills.domain_page import READ_DOMAIN_PAGE
 from ..campus_cluster.subskills.minta_campus import (
-    CLASSROOM_CONFIRMATION, CLASSROOM_PENDING, campus_intent,
+    CLASSROOM_CONFIRMATION, CLASSROOM_PENDING, campus_intent, explicit_book_loan,
     redact_classroom_contact,
 )
 from ..campus_cluster.subskills.rumor_assessment import CAMPUS_RUMOR
@@ -44,11 +46,13 @@ from ..reliability import (
 )
 from ..reliability.review import structured_receipt
 from .campus_planning import (
-    ActionReview, campus_action_draft, last_answered_user, matching_gym_slots, pending_campus_action,
-    pending_confirmation_context, recent_gym_slots, review_campus_action,
+    ActionReview, campus_action_draft, campus_action_draft_turn, campus_action_turns, last_answered_user,
+    matching_gym_slots, pending_campus_action,
+    gym_court_reply, pending_confirmation_context, recent_gym_slots, recent_read_context, resolve_listed_action, selected_court_lookup,
+    review_campus_action,
 )
 from .classroom_dialog import (
-    CLARIFY_CAMPUS_TURN, CONFIRM_PENDING, ClassroomTurn, classroom_draft, classroom_route_turn, plan_campus_turn,
+    CLARIFY_CAMPUS_TURN, CONFIRM_PENDING, AbandonedDraft, ClassroomTurn, classroom_draft, classroom_route_turn, plan_campus_turn,
 )
 from .persona import MAIN_AGENT_PERSONA
 from .campus_timetable import format_timetable
@@ -78,6 +82,12 @@ OPENING_ANSWER_INSTRUCTIONS = (
 )
 ABANDON_RESERVATION = frozenset({"取消预约", "取消本次预约", "放弃预约", "不预约了"})
 ABANDON_CAMPUS_ACTION = frozenset({"取消办理", "放弃办理"})
+ABANDON_BOOKING = {
+    "classroom.start": ABANDON_RESERVATION,
+    "gym.start": ABANDON_RESERVATION,
+    "club.start": frozenset({"放弃报名", "不报名了"}),
+    "library.start": frozenset({"放弃借阅", "不借了"}),
+}
 MAIN_ANSWER_INSTRUCTIONS = (
     "你是中传校园助手，由你向用户给出最终回答。"
     f"{CONVERSATION_CONTINUITY}"
@@ -88,6 +98,7 @@ MAIN_ANSWER_INSTRUCTIONS = (
     "以本轮提供的可办理事项清单了解当前账号可申请的业务、所需信息和前置校验。"
     "自行判断用户是在询问、准备办理还是补充资料。已经提供的资料不重复索要，意图不清楚时只问最需要确认的一项。"
     "用户询问如何使用已接入的办理功能时，按清单说明可操作的下一步。"
+    "有校园助手网页的账号说明时，用实际网页的入口和限制回答登录、绑定和资料问题。"
     "路线问题需要明确起点和终点。用户只说校门且可能有多个入口时，先问从哪个门出发。"
     "有校园地图 walking_route 结果时，按道路、方向和距离逐段给出走法，距离写作约数，并保留终点入口提示和来源。"
     "地图只有点位或路段不连通时，答能确认的位置，不补写缺失的路线。"
@@ -99,6 +110,8 @@ MAIN_ANSWER_INSTRUCTIONS = (
     "回答公众号文章的问题时，优先依据读取到的正文。引用标题、公众号、发布时间及已有原文链接。"
     "查询公众号名称时按名录的账户名称回答。正文关键词搜索的覆盖范围以 body_coverage 为准。"
     "只取得索引信息或部分摘要时，只使用这些资料能确认的内容，指出正文中仍无法核对的细节。"
+    "查询某日有无推送时，说明索引中实际查到的记录。索引内容的更新时间与采集执行记录分开理解。"
+    "索引陈旧或覆盖不全时，保留原公众号可能另有发布的余地。"
     "只问如何核实一条转发通知时，直接说明怎样按标题找原文、核对发布单位和时间、查看后续更正及联系发文部门。"
     "渠道和步骤可以作为核对方法说明。具体联系方式、已发布的通知及消息真伪仍需证据。"
     "当前资料只支持近期报道时，列出一两条相关报道，说明是否能确认有即将举行或开放报名的活动。"
@@ -315,6 +328,8 @@ class CampusRunner:
                 role: ReliableAgentBackend.from_skills(
                     llm, reviewer, skills=registries[role], rules=(CAMPUS_EVIDENCE_RULE,),
                     allowed_tools=campus_tools if role == AgentId.CAMPUS_SERVICES else None,
+                    evidence_tools=(WECHAT_ARTICLES.name, CAMPUS_DIGEST.name, READ_DOMAIN_PAGE.name)
+                    if role == AgentId.INFORMATION_SEARCH else (),
                     finalize_on_tool_limit=True,
                 )
                 for role in AgentId if role != AgentId.RUMOR_ASSESSMENT
@@ -342,11 +357,15 @@ class CampusRunner:
                                else scope_actions(registered, None, {}))
                 return catalog
 
+            action_turn = campus_action_draft_turn(context.history) if campus_chat else None
             routing = router_factory(context) if router_factory is not None else LLMRouter(
                 llm, feedback=routing_feedback, allow_direct=True,
                 capabilities=capabilities, allow_action_plans=campus_chat is not None,
                 gym_slots=recent_gym_slots(context.history) if campus_chat else (),
+                read_context=recent_read_context(context.history),
                 action_draft=campus_action_draft(context.history) if campus_chat else None,
+                action_draft_interrupted=action_turn is not None and action_turn is not last_answered_user(context.history),
+                action_draft_collecting=bool(action_turn and action_turn.get("campus_action_draft")),
             )
             cluster = build_campus_cluster(backends=backends, router=routing)
             cluster.registry.get(AgentId.CAMPUS_SERVICES).skill_registry = registries[AgentId.CAMPUS_SERVICES]
@@ -410,33 +429,33 @@ class CampusRunner:
                     command = "确认预约" if draft is not None else "确认办理"
                 elif confirmation is None and (last_answered_user(context.history) or {}).get("campus_action_turn"):
                     command = "确认办理"
-            if command == "确认办理":
-                if pending is None:
-                    if draft is not None and draft.ready:
-                        return RunOutput("教室预约仍待确认。请回复「确认预约」。", Status.NEEDS_INPUT.value)
-                    if action_draft is not None:
-                        return self._await_details(context, action_draft)
-                    return RunOutput("当前会话没有待确认的校务办理。请先发起办理。", Status.NEEDS_INPUT.value)
-                return await self._run_action(context, self.cluster_factory(context), pending)
-            if command == "确认预约":
-                if draft is not None and draft.ready:
-                    return await self._run_action(context, self.cluster_factory(context), draft.plan)
-                if draft is not None:
+            if command == "确认办理" or command in BOOKING_CONFIRMATIONS.values():
+                if draft is not None and command in {"确认办理", "确认预约"}:
+                    if draft.ready:
+                        if command == "确认预约":
+                            return await self._run_action(context, self.cluster_factory(context), draft.plan)
+                        return self._confirmation_hint(draft.plan)
                     return RunOutput("教室预约仍在补资料，请接着填写刚才提示的信息。", Status.NEEDS_INPUT.value)
-                if pending is not None and pending.action == "gym.start":
+                if pending is not None and command in {"确认办理", BOOKING_CONFIRMATIONS.get(pending.action)}:
                     return await self._run_action(context, self.cluster_factory(context), pending)
-                if action_draft is not None and action_draft.action == "gym.start":
+                if action_draft is not None and command in {"确认办理", BOOKING_CONFIRMATIONS.get(action_draft.action)}:
                     return self._await_details(context, action_draft)
-                return RunOutput("当前会话没有待确认的预约。请先发起预约。", Status.NEEDS_INPUT.value)
-            reservation_pending = draft is not None or (pending is not None and pending.action == "gym.start") or (
-                action_draft is not None and action_draft.action == "gym.start"
-            )
-            if command in ABANDON_CAMPUS_ACTION or (reservation_pending and command in ABANDON_RESERVATION):
-                if draft is None and pending is None and action_draft is None:
+                return RunOutput(f"当前会话没有待确认的{command[2:]}。请先发起{command[2:]}。", Status.NEEDS_INPUT.value)
+            active = draft.plan if draft is not None else action_draft or pending
+            if command in ABANDON_CAMPUS_ACTION or (active and command in ABANDON_BOOKING.get(active.action, ())):
+                if active is None:
                     return RunOutput("当前会话没有待放弃的校务办理。", Status.NEEDS_INPUT.value)
                 return self._action_output("已放弃这项待办理事项。", Status.COMPLETED.value)
+            if model is not None and (loan := explicit_book_loan(context.query)) is not None:
+                return await self._run_action(context, self.cluster_factory(context), loan, confirm_first=True)
+            if not request.targets or request.targets == (AgentId.CAMPUS_SERVICES,):
+                if court_reply := await self._continue_courts(context, active):
+                    return court_reply
             intent = campus_intent(context.query)
-            turn = await plan_campus_turn(context.query, context.history, model, draft, confirmation, intent)
+            turn = await plan_campus_turn(context.query, context.history, model, draft, confirmation, intent,
+                                          active.action if active else None)
+            if isinstance(turn, AbandonedDraft):
+                return await self._after_abandon(context, turn.followup)
             if turn == CONFIRM_PENDING and confirmation_plan is not None and confirmation is not None:
                 if self.action_reviewer is not None and await review_campus_action(
                     self.action_reviewer, context, confirmation_plan, confirmation=confirmation,
@@ -446,6 +465,8 @@ class CampusRunner:
             if turn == CLARIFY_CAMPUS_TURN:
                 if confirmation_plan is not None:
                     return self._confirmation_hint(confirmation_plan, clarify=True)
+                if action_draft is not None:
+                    return self._await_details(context, action_draft)
                 return RunOutput("你是在补充刚才的教室预约，还是想问一件新事？", Status.NEEDS_INPUT.value)
             if isinstance(turn, ClassroomTurn):
                 cluster = self.cluster_factory(context)
@@ -524,6 +545,9 @@ class CampusRunner:
         if proposal := result.plan.campus_action:
             if self.campus_chat is None:
                 return RunOutput("校园服务尚未启用这项办理能力。", Status.NEEDS_CONFIGURATION.value)
+            proposal, question = resolve_listed_action(context.query, context.history, proposal)
+            if question:
+                return self._unreviewed_action(context, question, Status.NEEDS_INPUT)
             if proposal.action == "classroom.start":
                 classroom = classroom_route_turn(context.query, proposal)
                 if classroom is not None:
@@ -542,7 +566,7 @@ class CampusRunner:
                                ("时段", ("start_time", "end_time")))
                     fields = [label for label, keys in options
                               if len({tuple(slot[key] for key in keys) for slot in slots}) > 1]
-                    content = f"前面的时段表里有多个符合的选项，请补充{'和'.join(fields)}。"
+                    content = f"刚才的时段表里还有几个选项符合你的要求。请补充{'和'.join(fields)}，我就能找到具体的场次。"
                     return self._action_output(content, Status.NEEDS_INPUT.value,
                                                {"content": content, "campus_action_draft": proposal.model_dump()})
             return await self._run_action(context, cluster, proposal, confirm_first=True, review=True)
@@ -795,7 +819,7 @@ class CampusRunner:
                 if getattr(reply, "status", None) == "success":
                     table = json.loads(reply.content)
                     content = format_timetable(table, available_only=query.available_only)
-                    receipt = table
+                    receipt = {**table, "query": query.model_dump(exclude_defaults=True)}
                 else:
                     content = getattr(reply, "content", "暂时无法读取当前的校务时段。")
             except (ValueError, KeyError, TypeError, TimeoutError):
@@ -810,12 +834,70 @@ class CampusRunner:
         output.validate()
         return output
 
+    async def _continue_courts(self, context, active):
+        booking = None
+        if active and next(campus_action_turns(context.history), None) is last_answered_user(context.history):
+            if active.action != "gym.start":
+                return None
+            booking = active
+        asked_court = bool(booking and "选几号" in context.history[-1]["content"])
+        choice = gym_court_reply(context.query, recent_gym_slots(context.history), booking, asked_court=asked_court)
+        if not choice:
+            return None
+        target, courts, days = choice
+        if booking is None:
+            query = selected_court_lookup(context.history, target, courts, days)
+            if query is not None:
+                return await self._run_timetable(context, self.cluster_factory(context), query)
+            return None
+        values = {key: value for key, value in booking.arguments.items() if key != "court_id"}
+        if len(courts) > 1:
+            content = f"一次预约可以选一个场地。你提到了{'、'.join(courts)} 号，这次想选几号？"
+            saved = CampusActionPlan(action=booking.action, target=target, arguments=values)
+            return self._action_output(content, Status.NEEDS_INPUT.value,
+                                       {"content": content, "campus_action_draft": saved.model_dump()})
+        selected = CampusActionPlan(action=booking.action, target=target, arguments={**values, "court_id": courts[0]})
+        return await self._run_action(context, self.cluster_factory(context), selected, confirm_first=True, review=True)
+
     async def _run_classroom(self, context, cluster, classroom):
         # Preparing a draft only collects fields or previews the reservation. Submission is a separate turn.
+        if classroom.needs_date:
+            content = "你给的时间我记下了。你打算预约哪一天？"
+            return self._action_output(content, Status.NEEDS_INPUT.value, {
+                "content": content, CLASSROOM_PENDING: True, "classroom_source": classroom.source,
+            })
         return await self._run_action(
             context, cluster, classroom.plan, confirm_first=classroom.confirm_first,
             classroom_source=classroom.source,
         )
+
+    async def _after_abandon(self, context, followup):
+        closed = self._action_output("已撤下刚才的待办。", Status.COMPLETED.value)
+        if not followup:
+            return closed
+        history = (*context.history,
+                   {"role": "user", "content": context.query, "campus_action_turn": True},
+                   {"role": "assistant", "content": closed.content, "reply_status": closed.result_status})
+        try:
+            answer = await self.run(replace(context, history=history, query=followup))
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Follow-up after withdrawal failed (%s)", type(exc).__name__)
+            return replace(closed, content=closed.content + "后面那项请求暂时无法完成。", result_status=Status.PARTIAL.value)
+        content = closed.content + "\n\n" + answer.content
+        steps = list(answer.steps)
+        for index, step in enumerate(steps):
+            if step["step_id"] == "minta-action":
+                result = {**step["result"], "compound_reply": content}
+                if (source := result.get("classroom_source")) and source["spans"]:
+                    # Stored spans refer to the full user message, not just the follow-up clause.
+                    offset = unicodedata.normalize("NFKC", context.query).rindex(unicodedata.normalize("NFKC", followup))
+                    spans = {field: [left + offset, right + offset] for field, (left, right) in source["spans"].items()}
+                    result["classroom_source"] = {**source, "spans": spans}
+                steps[index] = {**step, "result": result}
+                break
+        else:
+            steps = [*closed.steps, *steps]
+        return replace(answer, content=content, steps=tuple(steps))
 
     async def _run_action(self, context, cluster, plan, *, confirm_first=False, review=False, classroom_source=None,
                           gym_slot=None):
@@ -844,6 +926,9 @@ class CampusRunner:
                     result["classroom_target"] = pending.target
             if classroom_source is not None:
                 result["classroom_source"] = classroom_source
+            elif (reply.reason == CLASSROOM_PENDING and not confirm_first
+                  and (previous := classroom_draft(context.history)) is not None and previous.ready):
+                result["classroom_source"] = {"decision": "fill", "spans": {}, "times": {}}
         elif reply.reason == CAMPUS_ACTION_CONFIRMATION and pending is not None:
             result["pending_campus_action"] = pending.model_dump()
         elif reply.reason == CAMPUS_ACTION_DETAILS and pending is not None:
@@ -852,15 +937,19 @@ class CampusRunner:
 
     @staticmethod
     def _await_details(context, draft):
-        previous = last_answered_user(context.history) or {}
+        previous = campus_action_draft_turn(context.history) or {}
         content = previous.get("campus_action_reply") or "请接着补充刚才提示的内容。"
         return CampusRunner._action_output(content, Status.NEEDS_INPUT.value,
                                            {"content": content, "campus_action_draft": draft.model_dump()})
 
     @staticmethod
     def _unreviewed_action(context, content, status):
-        previous = last_answered_user(context.history) or {}
-        if draft := previous.get("campus_action_draft"):
+        previous = campus_action_draft_turn(context.history) or {}
+        draft = previous.get("campus_action_draft")
+        if pending := previous.get("pending_campus_action"):
+            if pending.get("action") in BOOKING_CONFIRMATIONS:
+                draft = pending
+        if draft is not None:
             return CampusRunner._action_output(content, status.value, {"content": content, "campus_action_draft": draft})
         if pending_campus_action(context.history) is not None:
             return CampusRunner._action_output(content, status.value)
@@ -868,9 +957,11 @@ class CampusRunner:
 
     @staticmethod
     def _confirmation_hint(plan, *, clarify=False):
-        classroom = plan.action == "classroom.start"
-        command = "确认预约" if classroom else "确认办理"
-        subject = "教室预约" if classroom else "校务办理"
+        command = BOOKING_CONFIRMATIONS.get(plan.action, "确认办理")
+        subject = {"classroom.start": "教室预约", "gym.start": "场馆预约", "club.start": "活动报名",
+                   "library.start": "图书借阅"}.get(plan.action, "校务办理")
+        if command in {"确认借阅", "确认报名"}:
+            command += "」或「确认办理"
         content = f"要提交刚才的{subject}，请回复「{command}」。"
         if clarify:
             content = f"你是在补充刚才的{subject}，还是想问一件新事？{content}"
@@ -894,7 +985,7 @@ class CampusRunner:
         self, request, *, opening: bool = False, support: bool = False, campus_threat: bool = False,
         fresh_threat: bool = False,
     ):
-        messages = [Message("system", GENERAL_ANSWER_INSTRUCTIONS), Message("system", MAIN_AGENT_PERSONA)]
+        messages = [Message("system", GENERAL_ANSWER_INSTRUCTIONS), Message("system", MAIN_AGENT_PERSONA), campus_clock_message()]
         timeout = self.answerer.config.llm_timeout
         fallback = (SUPPORT_FALLBACK, Status.COMPLETED.value) if support else (ANSWER_UNAVAILABLE, Status.FAILED.value)
         if support:
@@ -926,14 +1017,14 @@ class CampusRunner:
     async def _answer(
         self, request, references, status, artifacts, cluster=None, *, change_review=False, service_guide=None, resolved_query=None,
     ):
-        messages = [Message("system", MAIN_ANSWER_INSTRUCTIONS), Message("system", MAIN_AGENT_PERSONA)]
+        messages = [Message("system", MAIN_ANSWER_INSTRUCTIONS), Message("system", MAIN_AGENT_PERSONA), campus_clock_message()]
         if change_review:
             messages.append(Message("system", CHANGE_REVIEW_INSTRUCTIONS))
         if service_guide is not None:
             references += (service_guide,)
             messages.append(Message("system", (
                 "用校园服务的协作结果及本轮提供的动作资料说明现有校园服务的操作流程，"
-                "说明校园应用入口、操作顺序及当前账号所需的信息。"
+                "说明校园应用入口、操作顺序及当前账号所需的信息。涉及设备时，只给用户所问平台的步骤，个人授权由用户在设备上完成。"
                 "可预约时段以服务数据为准，缺少时段资料时仍可说明如何在页面查看。"
                 "有时段表回执时，同时列出用户询问的日期和具体起止。代办提示由系统附在回复末尾。"
             )))
@@ -987,7 +1078,9 @@ class CampusRunner:
             status = Status.PARTIAL.value
         answer = result.answer
         if service_guide is not None:
-            answer = answer.rstrip() + "\n\n需要的话，我也可以在这里帮你办理。"
+            offer = ("需要的话，我可以帮你查日程，也可以根据你看到的页面带你操作。"
+                     if service_guide.id == "campus-schedule-guide" else "需要的话，我也可以在这里帮你办理。")
+            answer = answer.rstrip() + "\n\n" + offer
             if status != Status.COMPLETED.value:
                 status = Status.PARTIAL.value
         return answer, status

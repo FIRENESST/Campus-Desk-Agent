@@ -13,7 +13,7 @@ beforeEach(async () => {
       startsAt: '2026-11-13T19:30', endsAt: '2026-11-13T21:00', capacity: 1 },
     { id: 'film', name: '旧城胶片漫步', description: '沿街取景', location: '南门集合',
       startsAt: '2026-11-14T14:00', endsAt: '2026-11-14T16:30', capacity: 2 },
-  ]);
+  ], { now: () => Date.parse('2026-11-01T00:00:00+08:00') });
   const app = createApp({ store });
   await new Promise((resolve) => {
     server = app.listen(0, '127.0.0.1', resolve);

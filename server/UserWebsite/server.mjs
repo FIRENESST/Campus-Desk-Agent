@@ -346,10 +346,10 @@ export function createWebsite(config = settings(), { casUrl = 'http://127.0.0.1:
     return session;
   }
 
-  function signIn(previousId, reply, passwordLogin = false, newId) {
+  function signIn(previousId, reply, browserLogin = false, newId) {
     const data = replyJson(reply);
     const pair = tokens(data);
-    const remember = passwordLogin && data.remember_token !== undefined;
+    const remember = browserLogin && data.remember_token !== undefined;
     if (remember && (typeof data.remember_token !== 'string' || !rememberedId.test(data.remember_token))) {
       throw gatewayError();
     }
@@ -358,7 +358,7 @@ export function createWebsite(config = settings(), { casUrl = 'http://127.0.0.1:
     checkCapacity(previousId);
     dropSession(previousId);
     cacheSession(id, pair, age);
-    return cookie(sessionName, id, passwordLogin && !remember ? null : age, secure);
+    return cookie(sessionName, id, browserLogin && !remember ? null : age, secure);
   }
 
   async function rememberedAccess(req, id) {
@@ -858,7 +858,7 @@ export function createWebsite(config = settings(), { casUrl = 'http://127.0.0.1:
         return replyToBrowser(res, await upstream(req, path), path === metadataPath ? 'application/samlmetadata+xml' : undefined);
       }
       if (method === 'POST' && path === startPath) return await campusStart(req, res, id);
-      if (method === 'POST' && path === '/v1/auth/login') {
+      if (method === 'POST' && ['/v1/auth/login', '/v1/auth/demo'].includes(path)) {
         checkCapacity(id);
         const reply = await upstream(req, path, { body: await readBody(req) });
         if (reply.status !== 200) return replyToBrowser(res, reply);

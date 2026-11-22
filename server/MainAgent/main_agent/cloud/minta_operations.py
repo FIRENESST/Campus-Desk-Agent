@@ -419,6 +419,7 @@ class CampusOperations:
         return row
 
     async def start(self, who, key, data: OperationInput, *, effect=None):
+        who.require_member()
         needs_teacher = data.service == "classroom" and who.role == "student"
         if needs_teacher and data.teacher is None:
             raise ServiceError(422, "teacher_contact_required", "学生预约教室需要填写老师姓名和电话号码")
@@ -615,9 +616,9 @@ class CampusOperations:
     async def confirmed_club_registrations(self, who):
         await self.viewer(who, "club")
         rows = await self.db.run(lambda c: c.execute(
-            """SELECT id, resource_id, upstream_id FROM campus_minta_operations
+            """SELECT id, resource_id, upstream_id, state FROM campus_minta_operations
                WHERE user_id=%s AND service='club' AND state=ANY(%s)""",
-            (who.user_id, list(ACTIVE_STATES)),
+            (who.user_id, [*ACTIVE_STATES, "closed"]),
         ).fetchall())
         spec = OPERATIONS["club"]
         confirmed = []
@@ -631,8 +632,9 @@ class CampusOperations:
             for record in records:
                 actor = record.get(spec.actor_field)
                 row = by_actor.get(actor) if isinstance(actor, str) else None
-                if row and valid_receipt(spec, row, record) and row["upstream_id"] in (None, record[spec.id_field]):
-                    confirmed.append(record)
+                if (row and (row["state"] != "closed" or record.get("completed_activity"))
+                        and valid_receipt(spec, row, record) and row["upstream_id"] in (None, record[spec.id_field])):
+                    confirmed.append({**record, "operation_id": str(row["id"])})
         return confirmed
 
     async def reconcile_operation(self, who, operation_id):
@@ -662,19 +664,22 @@ class CampusOperations:
                     match = next((item for item in by_actor.get(upstream_actor(row), ()) if valid_receipt(spec, row, item)
                                   and row["upstream_id"] in (None, item[spec.id_field])), None)
                     unconfirmed = row["state"] in {"pending", "uncertain"}
-                    needs_period = service == "library" and row["state"] == "active" and not row["loan_borrowed_at"]
+                    needs_period = row["state"] == "active" and (
+                        (service == "library" and not row["loan_borrowed_at"]) or
+                        (service == "gym" and row["gym_slot_id"] and not row["gym_slot_details"])
+                    )
                     if match and (unconfirmed or needs_period):
                         try:
-                            window = receipt_loan_window(row, match)
+                            loan_window = receipt_loan_window(row, match)
                             slot = receipt_gym_slot(row, match)
                         except GatewayUncertain:
                             if row["state"] == "pending":
                                 replacements[row["id"]] = await self._transition(row, "uncertain")
                             continue
-                        if unconfirmed or window:
+                        if unconfirmed or loan_window or slot:
                             replacements[row["id"]] = await self._transition(
                                 row, "active", remote=match[spec.id_field], name=receipt_name(spec, match),
-                                loan=window, gym_slot=slot,
+                                loan=loan_window, gym_slot=slot,
                             )
                     elif not match and (row["resource_id"] in purged or row["state"] in {"active", "closing", "close_uncertain"}):
                         replacements[row["id"]] = await self._transition(row, "closed")
@@ -688,6 +693,7 @@ class CampusOperations:
         return rows, True
 
     async def close(self, who, operation_id, *, effect=None):
+        who.require_member()
         def claim(connection):
             if effect:
                 lock_effect_run(connection, who, effect)

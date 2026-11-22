@@ -168,6 +168,9 @@ tbody tr:focus-within, tbody tr:hover { background: #eff5ee; }
 .weread-session-badge { background: var(--surface); color: var(--muted); }
 .weread-session-badge[data-session="online"] { background: #e9f1e8; color: var(--accent); }
 .weread-session-badge[data-session="needs_login"] { background: #f5eddc; color: #735528; }
+#weread-limit { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+#weread-limit[data-state="limited"] { color: #923927; }
+#weread-limit[data-state="suspected"] { color: #765419; }
 pre { overflow: auto; max-height: 480px; margin: 0; padding: 12px; border-radius: 9px; background: #f4f7f1; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; }
 dialog { width: min(480px, calc(100% - 30px)); padding: 23px; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); }
 dialog h2 { margin-bottom: 14px; }
