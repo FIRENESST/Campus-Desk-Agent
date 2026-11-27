@@ -197,9 +197,9 @@ export function createCampusPanels(request, currentUser, askRumor) {
       openActivity: id => open('activities', focusTrigger, id),
       openCalendarSync: () => open('calendar-sync', focusTrigger, null, { fromSchedule: true }),
       openSchedule: () => open('schedule', focusTrigger),
-      askRumor: (claim, publishedOn) => {
+      askRumor: (claim, publishedOn, noticeTitle) => {
         close();
-        askRumor(claim, publishedOn);
+        askRumor(claim, publishedOn, noticeTitle);
       },
     };
     active = current;

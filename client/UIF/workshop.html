@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#173c32">
+  <title>创意工坊 · 中传校园助手</title>
+  <link rel="icon" href="/campus.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/workshop.css">
+  <script type="module" src="/workshop.js"></script>
+</head>
+<body>
+  <header class="top"><div class="top-inner">
+    <a class="brand" href="/"><img src="/campus.svg" alt="" width="34" height="34"><span>中传校园助手</span></a>
+    <span class="crumb">校园应用 / 创意工坊</span><a class="back" href="/">返回校园助手</a>
+  </div></header>
+  <main>
+    <div class="intro"><h1>创意工坊</h1><p>把经常要传传做的事，做成一个自己的插件。</p></div>
+    <p id="account-notice" class="notice" role="status" hidden></p>
+    <div class="layout">
+      <div class="workspace">
+        <section class="card creator" aria-labelledby="create-title">
+          <h2 id="create-title">生成插件</h2>
+          <form id="generate-form">
+            <label for="brief">你希望插件帮你做什么？</label>
+            <textarea id="brief" maxlength="3000" rows="4" required placeholder="例如，查找最近一周的校园讲座，按举办时间整理，并附上报名链接。"></textarea>
+            <div class="examples" aria-label="示例需求"><span>试试</span>
+              <button type="button" data-example="news">讲座周报</button>
+              <button type="button" data-example="guide">校园向导</button>
+              <button type="button" data-example="writing">笔记整理</button>
+            </div>
+            <div class="action-line"><button type="submit" id="generate" class="primary" disabled>一键生成插件</button>
+              <span id="generate-status" role="status" class="message"></span></div>
+          </form>
+        </section>
+        <section class="card detail" id="detail" aria-labelledby="plugin-title" hidden>
+          <div class="section-head"><h2 id="plugin-title" tabindex="-1"></h2><span class="state" id="plugin-state"></span></div>
+          <p id="description"></p><div id="permissions" class="permissions"></div>
+          <details><summary>查看执行说明</summary><p id="instructions" class="preserve"></p></details>
+          <form id="preview-form">
+            <label for="sample">试运行</label>
+            <textarea id="sample" maxlength="8000" rows="3" required></textarea>
+            <div class="action-line"><button class="secondary" id="preview" type="submit">试运行</button>
+              <button class="quiet" id="cancel-run" type="button" hidden>停止运行</button>
+              <span id="run-status" class="message" role="status"></span></div>
+          </form>
+          <article id="result" class="result" hidden aria-label="试运行结果"><h3>运行结果</h3><div id="answer"></div></article>
+          <div class="manage"><button type="button" class="primary" id="toggle"></button>
+            <a class="secondary" id="use" hidden>在对话中使用</a>
+            <button type="button" class="quiet danger" id="remove">删除插件</button></div>
+          <p id="manage-status" class="message" role="status"></p>
+        </section>
+      </div>
+      <aside class="card library" aria-labelledby="library-title">
+        <div class="section-head"><h2 id="library-title">我的插件</h2><span class="count" id="count">0</span></div>
+        <p id="empty">生成的插件会出现在这里，只有你可以使用。</p>
+        <div id="plugins" class="plugin-list"></div>
+      </aside>
+    </div>
+  </main>
+  <dialog id="confirm-delete" aria-labelledby="delete-title">
+    <form method="dialog"><h2 id="delete-title">删除插件？</h2><p id="delete-description"></p>
+      <div class="dialog-actions"><button class="secondary" value="cancel" autofocus>保留插件</button>
+        <button class="destructive" value="delete">删除</button></div>
+    </form>
+  </dialog>
+</body></html>

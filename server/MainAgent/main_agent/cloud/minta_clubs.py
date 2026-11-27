@@ -127,6 +127,7 @@ class ManagedActivity(BaseModel):
     name: str
     description: str
     location: str
+    place_id: str | None = None
     starts_at: str
     ends_at: str | None = None
     capacity: int
@@ -141,9 +142,15 @@ class CatalogActivityRow(ManagedActivity):
     club_name: str | None = None
 
 
+class ActivityPlace(BaseModel):
+    id: ResourceId
+    name: str
+
+
 class CatalogActivityPage(BaseModel):
     items: list[CatalogActivityRow] = Field(max_length=40)
     next_offset: Annotated[int, Field(ge=0)] | None
+    places: list[ActivityPlace] = Field(default_factory=list)
 
 
 async def admin_activity_catalog(gateway, *, offset=0, activity_id=None, command=None):
@@ -161,6 +168,8 @@ async def admin_activity_catalog(gateway, *, offset=0, activity_id=None, command
             raise GatewayUncertain
         return {"activity": activity.model_dump()}
     except GatewayRejected as exc:
+        if exc.code == "INVALID_ACTIVITY_PLACE":
+            raise ServiceError(422, "invalid_activity_place", "请选择校园地图中的活动地点。") from None
         if exc.code == "CONFLICT":
             raise ServiceError(409, "activity_changed", "请刷新后核对活动版本和已报名人数。") from None
         if exc.code == "INVALID_ARGUMENT":
@@ -283,6 +292,8 @@ async def list_clubs(gateway, user_id, viewer=None, *, include_archive_summary=F
         if not isinstance(response.get("clubs"), list):
             raise ValueError
         result = {"items": [ClubSummary.model_validate(club).model_dump() for club in response["clubs"]]}
+        if include_archive_summary:
+            result["places"] = [ActivityPlace.model_validate(p).model_dump() for p in response.get("places", [])]
         if include_archive_summary and "archive_summary" in response:
             result["archive_summary"] = ArchiveSummary.model_validate(response["archive_summary"]).model_dump()
         return result
@@ -328,6 +339,8 @@ async def change_club(gateway, user_id, registrant, key, command: ClubCommand, *
             result["effect"] = response["effect"]
         return result
     except GatewayRejected as exc:
+        if exc.code == "INVALID_ACTIVITY_PLACE":
+            raise ServiceError(422, "invalid_activity_place", "请选择校园地图中的活动地点。") from None
         if exc.code == "CONFLICT" and data["action"] in {"restore", "restore_activity"}:
             raise ServiceError(409, "club_archives_changed", "归档状态已变化，请刷新后再操作。") from None
         raise exc.as_service_error() from None

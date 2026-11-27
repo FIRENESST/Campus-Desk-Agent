@@ -6,7 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from main_agent import Message
@@ -262,6 +262,33 @@ class RoutingFeedbackIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def context(prompt, targets=(), history=()):
         return ExecutionContext(uuid4(), uuid4(), uuid4(), uuid4(), prompt, targets, history)
+
+    async def test_a_model_direct_answer_and_an_unrecognized_plan_have_distinct_records(self):
+        self.feedback.set_enabled(True)
+
+        class Model:
+            plan = ""
+
+            async def complete(self, messages, tools):
+                if "范围判断" in messages[0].content:
+                    return Message("assistant", '{"campus":true}')
+                return Message("assistant", self.plan)
+
+        model = Model()
+        runner = CampusRunner.with_model(model, routing_feedback=self.feedback)
+        with patch.object(runner, "_answer", AsyncMock(return_value=("已回答。", "completed"))), patch(
+            "main_agent.mcp_tools.connect_main_agent_mcp", side_effect=TimeoutError,
+        ):
+            for query, plan_text, source, direct in (
+                ("说明学校概况", '{"direct":true}', "model_direct", True),
+                ("简述学校概况", "无法解析的回复", "unrecognized_plan", False),
+            ):
+                model.plan = plan_text
+                output = await runner.run(self.context(query))
+                route = next(a["payload"] for a in output.artifacts if a["kind"] == "route_plan")
+                self.assertEqual(route["decision_source"], source)
+                sample = next(row for row in self.feedback.list_samples() if row["prompt"] == query)
+                self.assertEqual(sample["answered_direct"], direct)
 
     async def test_direct_feedback_can_correct_the_initial_scope_decision(self):
         self.feedback.set_enabled(True)

@@ -1464,6 +1464,27 @@ dialog form .checkbox-label { display: flex; align-items: center; gap: 8px; min-
 .map-building { fill: #fffef8; stroke: #a8b9a8; stroke-width: 1.1; }
 .map-walkway_candidate { fill: none; stroke: var(--map-route); stroke-width: 1.75; stroke-dasharray: 4 3; }
 .map-planned-route { fill: none; stroke: var(--map-selection); stroke-width: 3.5; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.activity-route-card {
+  box-sizing: border-box; width: min(100%, 28rem); margin: .2rem 0 .5rem; overflow: hidden;
+  color: var(--ink); background: var(--white); border: 1px solid var(--accent-border); border-radius: 12px;
+}
+.activity-route-card summary { padding: .65rem .8rem; cursor: pointer; font-weight: 700; overflow-wrap: anywhere; }
+.activity-route-card summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.activity-route-card summary span { display: inline-block; margin-inline-start: .6rem; color: var(--muted); font-size: .8em; }
+.activity-route-legend { display: flex; gap: .3rem 1rem; flex-wrap: wrap; padding: 0 .8rem .65rem; font-size: .84rem; }
+.activity-route-legend b { border-radius: 50%; color: white; background: #21604e; margin-right: .3rem; padding: .1em .32em; font-size: .85em; }
+.activity-route-legend span:last-child b { background: #94472a; }
+.activity-route-figure { position: relative; aspect-ratio: 2 / 1; background: #eff3ea; color: #254637; }
+.activity-route-figure svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+.activity-route-figure path { vector-effect: non-scaling-stroke; }
+.activity-route-figure .map-walkway_candidate { stroke: #8a9f8f; stroke-width: 1; stroke-dasharray: 2 2; }
+.activity-route-figure .map-planned-route { stroke: #21604e; stroke-width: 3; }
+.activity-route-figure circle { fill: #21604e; stroke: white; stroke-width: 1.5; }
+.activity-route-figure .route-end circle { fill: #94472a; }
+.activity-route-figure text { fill: white; font-size: 10px; font-weight: 700; }
+.activity-route-figure > span, .activity-route-figure a { position: absolute; right: .3rem; padding: 1px 4px; background: #fffffff0; border-radius: 3px; font-size: 11px; color: #254637; }
+.activity-route-figure > span { top: .3rem; }
+.activity-route-figure a { bottom: .2rem; }
 .map-spatial { position: relative; }
 .campus-map-canvas {
   display: block; width: 100%; aspect-ratio: 540 / 394; background: #e8eee8;

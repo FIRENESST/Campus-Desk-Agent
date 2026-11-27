@@ -15,17 +15,21 @@ class InvalidLLMResponse(LLMError):
 
 
 class OpenAICompatibleLLMClient:
-    def __init__(self, client: AsyncOpenAI, model: str, *, json_completion_options: dict[str, Any] | None = None):
+    def __init__(self, client: AsyncOpenAI, model: str, *, json_completion_options: dict[str, Any] | None = None,
+                 tool_history_options: dict[str, Any] | None = None):
         self._client = client
         self._model = model
         self._json_completion_options = json_completion_options
+        self._tool_history_options = tool_history_options
 
     async def complete(
         self,
         messages: list[Message],
         tools: list[ToolSpec],
     ) -> Message:
-        return await self._complete(messages, tools)
+        # A replayed tool receipt can come from the planner, without provider-specific reasoning state.
+        options = self._tool_history_options if any(message.tool_calls for message in messages) else None
+        return await self._complete(messages, tools, options)
 
     async def complete_json(self, messages: list[Message]) -> Message:
         return await self._complete(messages, [], self._json_completion_options)

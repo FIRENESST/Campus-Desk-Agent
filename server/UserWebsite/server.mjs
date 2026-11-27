@@ -2,8 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
-import { resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { APK_FILENAME, APK_PATH, APK_TYPE, DOWNLOAD_PORT, MAX_RELEASE_BYTES, QR_PATH, qrOrigin } from '../AndroidAppServer/server.mjs';
@@ -25,6 +25,9 @@ const avatarAssets = [
 ];
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/workshop', ['workshop.html', 'text/html; charset=utf-8']],
+  ['/workshop.css', ['workshop.css', 'text/css; charset=utf-8']],
+  ['/workshop.js', ['workshop.js', 'text/javascript; charset=utf-8']],
   ['/privacy', ['privacy.html', 'text/html; charset=utf-8']],
   ['/privacy.css', ['privacy.css', 'text/css; charset=utf-8']],
   ['/auth/password.css', [new URL('password.css', loginAssets), 'text/css; charset=utf-8']],
@@ -104,6 +107,9 @@ const calendarEventPath = new RegExp(`^/v1/calendar/events/${uuid}$`);
 const todoPath = '/v1/calendar/microsoft-todo';
 const todoCallback = '/oauth/microsoft-todo/callback';
 const userRoutes = [
+  ['GET|POST', /^\/v1\/workshop\/plugins$/],
+  ['GET|PATCH|DELETE', new RegExp(`^/v1/workshop/plugins/${uuid}$`)],
+  ['POST', new RegExp(`^/v1/workshop/plugins/${uuid}/preview$`)],
   ['GET', /^\/v1\/(?:me|auth\/identities|instances)$/],
   ['GET|PUT', /^\/v1\/profile$/],
   ['GET|POST', /^\/v1\/calendar\/events$/],
@@ -281,11 +287,12 @@ export function createWebsite(config = settings(), { casUrl = 'http://127.0.0.1:
       if (typeof csrf === 'string' && /^[a-f0-9]{64}$/.test(csrf)) headers.set('x-campus-admin-csrf', csrf);
       if (rumorAdmin && req.headers['x-campus-request'] === '1') headers.set('x-campus-request', '1');
     }
-    if ((photoGalleryPath.test(path) || /^\/v1\/(?:conversations\/[^/]+\/runs|runs\/[^/]+\/retry|minta\/(?:operations|clubs))$/.test(path))
+    if ((photoGalleryPath.test(path) || /^\/v1\/(?:conversations\/[^/]+\/runs|runs\/[^/]+\/retry|minta\/(?:operations|clubs)|workshop\/plugins(?:\/[^/]+\/preview)?)$/.test(path))
         && req.headers['idempotency-key']) {
       headers.set('idempotency-key', req.headers['idempotency-key']);
     }
-    const timeout = AbortSignal.timeout(events ? 105_000 : adminSession ? 190_000 : 25_000);
+    const designing = method === 'POST' && path === '/v1/workshop/plugins';
+    const timeout = AbortSignal.timeout(events ? 105_000 : adminSession ? 190_000 : designing ? 105_000 : 25_000);
     const signal = events ? AbortSignal.any([events, timeout]) : timeout;
     try {
       const response = await fetch(new URL(path, uimUrl), { method, headers, body, signal, redirect: rumorAdmin ? 'manual' : 'error' });
@@ -824,8 +831,7 @@ export function createWebsite(config = settings(), { casUrl = 'http://127.0.0.1:
         const body = await readFile(new URL(name, client)).catch(error => {
           if (error.code === 'ENOENT') throw new SiteError(404, 'asset_unavailable', '此资源尚未配置。');
           throw error;
-        });
-        return answer(res, 200, method === 'HEAD' ? undefined : body, { 'Content-Type': type });
+        });        return answer(res, 200, method === 'HEAD' ? undefined : body, { 'Content-Type': type });
       }
       if (method === 'GET' && path === '/health') return json(res, 200, { status: 'ok', service: 'user-website' });
       if (path === APK_PATH || path === QR_PATH) {

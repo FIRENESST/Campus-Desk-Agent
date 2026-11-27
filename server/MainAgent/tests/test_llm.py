@@ -31,6 +31,18 @@ def response_with(message):
 
 
 class OpenAICompatibleLLMClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stateless_tool_receipts_use_only_the_configured_history_options(self):
+        client = FakeOpenAI(response_with(SimpleNamespace(content="已整理", tool_calls=None)))
+        opts = {"extra_body": {"thinking": {"type": "disabled"}}}
+        llm = OpenAICompatibleLLMClient(client, "fixture", tool_history_options=opts)
+        history = [Message("user", "怎么走？"), Message("assistant", "", tool_calls=[ToolCall("map", "map", {})]),
+                   Message("tool", "路线回执", tool_call_id="map")]
+        await llm.complete(history, [])
+        self.assertEqual(client.completions.kwargs["extra_body"], opts["extra_body"])
+        self.assertNotIn("response_format", client.completions.kwargs)
+        await llm.complete(history[:1], [])
+        self.assertNotIn("extra_body", client.completions.kwargs)
+
     async def test_json_options_apply_only_to_structured_requests(self):
         client = FakeOpenAI(response_with(SimpleNamespace(role="assistant", content="{}", tool_calls=None)))
         llm = OpenAICompatibleLLMClient(client, "fixture-model", json_completion_options={

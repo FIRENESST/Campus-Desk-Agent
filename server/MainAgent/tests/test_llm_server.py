@@ -874,7 +874,7 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
     async def test_navigation_keeps_the_location_result_after_the_tool_limit(self):
         from navigation_fixture import navigation_fixture
         self.enterContext(navigation_fixture())
-        question = "从校门到图书馆怎么走？"
+        question = "我在北京校区一个入口附近，想步行去图书馆，能给我指个路吗？"
         answer = "你打算从哪个校门出发？我可以按出发点帮你确认路线。"
         intro = AgentId.CAMPUS_INTRODUCTION
         test = self
@@ -917,11 +917,83 @@ class ModelWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["phase"], "approved")
         self.assertEqual(snapshot["stats"]["tool_executions"], 1)
 
+    async def test_navigation_asks_for_a_gate_then_uses_it_even_if_main_review_fails(self):
+        from navigation_fixture import navigation_fixture
+        self.enterContext(navigation_fixture())
+        intro = AgentId.CAMPUS_INTRODUCTION
+        question = "从校门到图书馆怎么走？"
+        main_reviews = []
+        test = self
+
+        class Model:
+            async def complete(self, messages, tools):
+                if messages[0].content.startswith(REVIEW_INSTRUCTIONS):
+                    review = json.loads(messages[-1].content)
+                    if any(m["content"] == MAIN_ANSWER_INSTRUCTIONS for m in review["messages"]):
+                        main_reviews.append(review)
+                        return Message("assistant", "{}")
+                    return Message("assistant", json.dumps({
+                        "rule_checks": [{"rule_id": rule["id"], "status": "pass", "reason": "符合地图回执"}
+                                        for rule in review["rules"]], "claims": [], "issues": [],
+                    }))
+                if messages[0].content.startswith("你负责校园智能体路由"):
+                    test.fail("已识别的地图起终点仍然交给了通用路由")
+                test.assertFalse(tools)
+                return Message("assistant", "请按本轮地图回执确认路线。")
+
+        runner = CampusRunner.with_model(
+            Model(), skills_factory=lambda _: SkillRegistry({intro: (CAMPUS_STREET_VIEW,)}),
+            campus_chat=SimpleNamespace(read_handlers=lambda _: {}),
+        )
+        context = ExecutionContext(uuid4(), uuid4(), uuid4(), uuid4(), question, (intro.value,), ())
+        with patch("main_agent.mcp_tools.connect_main_agent_mcp", side_effect=AssertionError("问路进入了 RAG")):
+            first = await runner.run(context)
+            self.assertEqual(first.result_status, "needs_input")
+            for term in ("西门", "北门", "南门", "图书馆"):
+                self.assertIn(term, first.content)
+            second = await runner.run(replace(context, run_id=uuid4(), query="西门", targets=(), history=(
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": first.content, "reply_status": first.result_status},
+            )))
+        self.assertEqual(second.result_status, "completed")
+        for value in ("西门", "图书馆", "测试主路", "测试图书馆道路", "米"):
+            self.assertIn(value, second.content)
+        self.assertTrue(main_reviews)
+        for output, start in ((first, "校门"), (second, "西门")):
+            self.assertEqual([step["agent_id"] for step in output.steps], [intro.value])
+            artifacts = {item["kind"]: item["payload"] for item in output.artifacts}
+            self.assertEqual(artifacts["route_plan"]["decision_source"], "campus_map_endpoints")
+            tools = artifacts["snapshot"]["snapshot"]["executions"]
+            self.assertEqual([(t["name"], json.loads(t["arguments_json"])) for t in tools], [
+                ("campus_street_view", {"start": start, "destination": "图书馆"}),
+            ])
+
+    async def test_compound_plan_routes_only_its_walking_question_to_the_map(self):
+        from navigation_fixture import navigation_fixture
+        self.enterContext(navigation_fixture())
+        walk, general = "从西门到图书馆怎么走？", "解释什么是学分"
+
+        class Model:
+            async def complete(self, messages, tools):
+                if "范围判断" in messages[0].content:
+                    return Message("assistant", '{"compound":true}')
+                return Message("assistant", json.dumps({"parts": [
+                    {"query": walk, "route": {"direct": True}}, {"query": general, "route": {"general": True}},
+                ]}, ensure_ascii=False))
+
+        plan = await LLMRouter(Model(), allow_direct=True).route(
+            ClusterRequest("chat", walk + "再帮我" + general), build_campus_cluster().registry.profiles,
+        )
+        route, other = plan.parts
+        self.assertEqual([step.agent_id for step in route.plan.steps], [AgentId.CAMPUS_INTRODUCTION])
+        self.assertEqual(route.plan.decision_source, "campus_map_endpoints")
+        self.assertTrue(other.plan.general)
+
     async def test_navigation_provides_the_route_to_the_main_answer_and_reviewer(self):
         from navigation_fixture import navigation_fixture
         self.enterContext(navigation_fixture())
         question = "从西门走到阅览室怎么走？"
-        answer = "从西门沿测试主路向东，再沿测试图书馆道路向东。"
+        answer = "从西门沿测试主路向东，转向北，再沿测试图书馆道路向东。"
         intro = AgentId.CAMPUS_INTRODUCTION
         seen = []
         test = self

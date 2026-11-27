@@ -26,7 +26,7 @@ from MainProcessManager.online_admin_store import (
     IDLE_SECONDS, SESSION_SECONDS, OnlineAdminStore, admin_user_id, csrf_token,
 )
 from server.CASserver.store import CASStore, STATE_SUBDIR
-from server.CampusDigest.weread_admin import MAX_QR_BASE64, SCAN_PHASES, SESSION_STATES
+from server.CampusDigest.weread_admin import MAX_QR_BASE64, SCAN_FAILURES, SCAN_PHASES, SESSION_STATES, valid_qr_png
 from server.CampusDigest.weread_limits import public_limit_status
 
 
@@ -266,9 +266,11 @@ class OnlineAdmin:
             if (limit := public_limit_status(payload.get("rate_limit"))) is not None:
                 result["rate_limit"] = limit
             encoded = payload.get("qr_png_base64")
-            if action == "login" and phase == "waiting_scan" and isinstance(encoded, str) and len(encoded) <= MAX_QR_BASE64:
-                if base64.b64decode(encoded, validate=True).startswith(b"\x89PNG\r\n\x1a\n"):
-                    result["qr_png_base64"] = encoded
+            if action == "login" and phase == "waiting_scan" and valid_qr_png(encoded):
+                result["qr_png_base64"] = encoded
+            reason = payload.get("reason")
+            if action == "login" and phase == "failed" and isinstance(reason, str) and reason in SCAN_FAILURES:
+                result["reason"] = reason
         except (httpx2.HTTPError, ValueError, KeyError, TypeError, RecursionError):
             raise InterfaceError(503, "weread_unavailable", "微信读书暂不可用，请检查校园日报进程。") from None
         return _response(result, reply.status_code)

@@ -118,6 +118,28 @@ def official_evidence(entry):
         return False
 
 
+def official_case_notices(receipt):
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("official_notices"), list):
+        return []
+    return [
+        {field: item[field] for field in ("title", "url", "published", "quote", "provenance")}
+        for item in receipt["official_notices"][:3]
+        if official_evidence(item) and item["provenance"] == "official_article"
+        and len(item["quote"]) <= 700 and not any(char in item["url"] for char in '<>')
+        and isinstance(item.get("title"), str) and 0 < len(item["title"].strip()) <= 240
+    ]
+
+
+async def _assess(client, text, published):
+    payload = {"text": text, "published": published}
+    try:
+        return await _request(client, "POST", "/internal/rumor-assessment", json=payload)
+    except httpx2.HTTPStatusError as exc:
+        if exc.response.status_code not in {404, 405}:
+            raise
+        return await _request(client, "POST", "/api/assess", json=payload)
+
+
 async def _stored_review(client, claim):
     try:
         async with asyncio.timeout(3):
@@ -147,6 +169,10 @@ async def _verify_registered_claim(client, claim):
     entries = result.get("verification")
     if state not in ("checked", "partial") or not isinstance(entries, list):
         return {"claim_key": claim.key, "state": state if state in ("disabled", "busy", "outside_scope") else "unavailable"}
+    return _comparison(claim, entries)
+
+
+def _comparison(claim, entries):
     match = next((entry for entry in entries if isinstance(entry, dict) and entry.get("key") == claim.key), None)
     verdict = match.get("status") if match else None
     if not isinstance(verdict, str) or verdict not in _VERDICT_RELATIONS or match.get("pending_revisions"):
@@ -189,10 +215,10 @@ async def assess_campus_rumor(_context: SkillContext, args: CampusRumorInput) ->
         ) as client:
             published = args.published or datetime.now(CAMPUS_TIME_ZONE).date().isoformat()
             async with asyncio.timeout(8):
-                assessment = _Assessment.model_validate(
-                    await _request(client, "POST", "/api/assess", json={"text": args.text, "published": published}),
-                    strict=True,
-                )
+                response = await _assess(client, args.text, published)
+                assessment = _Assessment.model_validate(response, strict=True)
+            notices = official_case_notices(response)
+            comparisons = response.get("case_verification")
             claims = assessment.claims
             verification = []
             candidates = {claim.key: claim for claim in claims if claim.stance == "candidate" and not claim.external_school}
@@ -201,6 +227,10 @@ async def assess_campus_rumor(_context: SkillContext, args: CampusRumorInput) ->
                     async with asyncio.timeout(16):
                         for claim in islice(candidates.values(), 2):
                             recorded = await _stored_review(client, claim)
+                            if not recorded and isinstance(comparisons, list):
+                                archived = _comparison(claim, comparisons)
+                                if archived.get("official_evidence"):
+                                    recorded = archived
                             verification.append(recorded or await _verify_registered_claim(client, claim))
                 except TimeoutError:
                     pass
@@ -211,6 +241,7 @@ async def assess_campus_rumor(_context: SkillContext, args: CampusRumorInput) ->
         return _result({"state": "unavailable"}, "error")
     return _result({
         "state": "assessed", "assessment": assessment.model_dump(), "verification": verification,
+        **({"official_notices": notices} if notices else {}),
         "reference_date": published, "source_published": args.published is not None,
     }, "success")
 
@@ -219,6 +250,7 @@ CAMPUS_RUMOR = Skill(
     "assess_campus_rumor",
     "把待核的校园传闻、突发情况或显著变动交给谣言防控服务器，提取主张和复核优先级。"
     "对服务器监测库里已有的同一主张，读取后台的复核结论、官方对照和原文证据。"
+    "也可按话题找人工核验案例附的官方通知，返回原文摘录、发布日期和链接。"
     "待复核标签、优先级和帖子摘录只描述线索。没有匹配本次主张和日期的官方依据时，需要补查资料。"
     "转发内容带原发布时间时传入 published，未知时保留原话中的时间表达。",
     CampusRumorInput, assess_campus_rumor, read_only=True,

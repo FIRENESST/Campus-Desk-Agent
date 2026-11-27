@@ -12,7 +12,7 @@ from pydantic import (
 )
 
 from ...reliability.models import ToolResult
-from .walking_routes import distance_m, resolve_walk
+from .walking_routes import distance_m, known_walking_place, named_walk_request, resolve_walk, walking_place_id
 from ..skills import Skill, SkillContext, SkillInput
 
 
@@ -155,6 +155,7 @@ class StreetViewInput(SkillInput):
     point: Label | None = Field(default=None, description="点位 ID、名称或别名")
     start: Label | None = Field(default=None, description="步行路线起点，填具体校门或校内地标")
     destination: Label | None = Field(default=None, description="步行路线终点，和 start 同时填写")
+    include_path: bool = Field(default=False, description="需要在会话中绘制步行路线时返回路网折线")
     longitude: Longitude | None = Field(default=None, description="WGS84 经度，和纬度一起传")
     latitude: Latitude | None = Field(default=None, description="WGS84 纬度，和经度一起传")
     route_id: Slug | None = Field(default=None, description="可选，只在此路线的点位里匹配")
@@ -172,9 +173,25 @@ class StreetViewInput(SkillInput):
         return self
 
 
+def _map_root() -> Path:
+    return Path(os.getenv("CAMPUS_STREET_VIEW_DIR") or os.getenv("CAMPUS_NAVIGATION_DIR") or _DEFAULT_ROOT)
+
+
+def campus_walk_request(query, history=()):
+    return named_walk_request(_map_root(), query, history)
+
+
+def is_walking_place(value):
+    return known_walking_place(_map_root(), value)
+
+
+def campus_place_id(value):
+    return walking_place_id(_map_root(), value)
+
+
 def load_street_view() -> tuple[Path, StreetViewCatalog]:
     try:
-        root = Path(os.getenv("CAMPUS_NAVIGATION_DIR") or os.getenv("CAMPUS_STREET_VIEW_DIR") or _DEFAULT_ROOT).resolve()
+        root = _map_root().resolve()
         with (root / "street_view.json").open("rb") as stream:
             raw = stream.read(_MAX_MANIFEST_BYTES + 1)
         if len(raw) > _MAX_MANIFEST_BYTES:
@@ -201,7 +218,8 @@ def street_view_media(root: Path, catalog: StreetViewCatalog, name: str) -> tupl
 def resolve_street_view(catalog: StreetViewCatalog, query: StreetViewInput, root: Path | None = None) -> dict:
     response = {"campus_id": catalog.campus_id, "coordinate_system": "WGS84", "catalog_path": CAMPUS_VIEW_PATH}
     if query.start is not None:
-        return {**response, **resolve_walk(root or _DEFAULT_ROOT, catalog.campus_id, query.start, query.destination)}
+        return {**response, "requested": {"start": query.start, "destination": query.destination},
+                **resolve_walk(root or _DEFAULT_ROOT, catalog.campus_id, query.start, query.destination)}
     points = catalog.points
     if query.route_id is not None:
         route = catalog.route(query.route_id)
@@ -242,8 +260,7 @@ async def campus_street_view(_context: SkillContext, args: StreetViewInput) -> T
         data = await asyncio.to_thread(lookup)
     except StreetViewUnavailable as exc:
         return ToolResult(json.dumps({"status": "unavailable", "message": str(exc)}, ensure_ascii=False), "error")
-    if args.start is not None:
-        # The API supplies geometry to the map. Chat only needs directions and source attribution.
+    if args.start is not None and not args.include_path:
         data.pop("path", None)
     return ToolResult(json.dumps(data, ensure_ascii=False), "success")
 

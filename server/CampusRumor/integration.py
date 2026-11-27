@@ -4,6 +4,7 @@ import hmac
 import re
 from typing import Annotated
 
+from . import official_cases
 from .student import student_feed, verified_claim
 
 
@@ -14,7 +15,7 @@ def wrap(app, *, gateway_key):
     from starlette.middleware import Middleware
     from starlette.responses import JSONResponse
 
-    from app.core import storage
+    from app.core import db, storage
     from app.core.security import Boundary, Principal, UPLOAD_PATHS
 
     store_tip = getattr(storage, "store_tip", None)
@@ -27,8 +28,6 @@ def wrap(app, *, gateway_key):
     def tip(payload: Tip):
         if store_tip is None:
             # Delivery 1.2 stores text-only tips directly in the database.
-            from app.core import db
-
             tid = db.add_tip(payload.content)
         else:
             tid = store_tip(payload.content, "", None, "campus-desk")
@@ -41,6 +40,20 @@ def wrap(app, *, gateway_key):
         if record is None:
             raise HTTPException(404, "没有可复用的核验记录")
         return record
+
+    try:
+        from app.main import AssessPayload, api_assess
+    except ImportError:
+        pass
+    else:
+        def assess_with_notices(request: Request, payload: AssessPayload):
+            if not request.state.principal.can_write:
+                raise HTTPException(403, "需要操作员权限")
+            analysis = api_assess(payload)
+            notices, comparisons = official_cases.lookup(payload.text, payload.published, analysis)
+            return {**analysis, "official_notices": notices, "case_verification": comparisons}
+
+        app.add_api_route("/internal/rumor-assessment", assess_with_notices, methods=["POST"], include_in_schema=False)
 
     app.add_api_route("/internal/campus-desk/rumors", student_feed, methods=["GET"], include_in_schema=False)
     app.add_api_route("/internal/campus-desk/tips", tip, methods=["POST"], status_code=201, include_in_schema=False)

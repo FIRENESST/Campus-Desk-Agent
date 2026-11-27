@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { activityPlaces, campusPlace, legacyActivityPlace, migrateActivityPlaces } from './activity-places.js';
 
 function activityPoints(id) {
   return 1 + (createHash('sha256').update('campus-activity:').update(id).digest()[0] % 4);
@@ -9,6 +10,7 @@ export const managedActions = Object.freeze([
   'register', 'update', 'archive', 'publish_activity', 'update_activity', 'archive_activity',
   'restore', 'restore_activity',
 ]);
+
 
 export class ClubError extends Error {
   constructor(code, message) {
@@ -159,7 +161,8 @@ export function createStore(activities = [], { database = ':memory:', now = Date
     for (const { id, name, description = '', previousDescription, location = '', startsAt, endsAt, capacity } of activities) {
       if (wasPurged('activity', id)) continue;
       checkActivityRange(startsAt, endsAt);
-      seed.run(id, name, description, location, startsAt, endsAt, capacity);
+      const place = legacyActivityPlace(location, name);
+      seed.run(id, name, description, place.name, startsAt, endsAt, capacity);
       if (previousDescription !== undefined) {
         const saved = findDemo.get(id);
         if (saved) {
@@ -169,6 +172,7 @@ export function createStore(activities = [], { database = ':memory:', now = Date
         }
       }
     }
+    migrateActivityPlaces(db);
   });
 
   function getClub(id) {
@@ -236,7 +240,7 @@ export function createStore(activities = [], { database = ':memory:', now = Date
   }
 
   function activityView({ id, name, description, location, startsAt, endsAt, capacity, remaining, version, archived }) {
-    return { id, name, description, location, starts_at: startsAt, ends_at: endsAt, capacity, remaining,
+    return { id, name, description, location, place_id: campusPlace(location)?.id ?? null, starts_at: startsAt, ends_at: endsAt, capacity, remaining,
       points: activityPoints(id), version, archived: Boolean(archived) };
   }
 
@@ -285,8 +289,11 @@ export function createStore(activities = [], { database = ':memory:', now = Date
     const end = requiredText(data.ends_at, '结束时间');
     checkActivityRange(start, end);
     if (activityTimestamp(end, '结束时间') <= now()) throw new ClubError('INVALID_ARGUMENT', '活动结束时间须晚于当前时间');
+    const location = requiredText(data.location, '地点');
+    const place = campusPlace(location);
+    if (activityPlaces.length && !place) throw new ClubError('INVALID_ACTIVITY_PLACE', '请从校园地图中选择活动地点。');
     return [requiredText(data.name, 'name'), requiredText(data.description, 'description'),
-      requiredText(data.location, 'location'), start, end, data.capacity];
+      place?.name ?? location, start, end, data.capacity];
   }
 
   function updateActivity(row, data) {
@@ -307,7 +314,7 @@ export function createStore(activities = [], { database = ':memory:', now = Date
         ORDER BY julianday(CASE WHEN substr(starts_at,-1)='Z' OR substr(starts_at,-6,1) IN ('+','-')
           THEN starts_at ELSE starts_at || '+08:00' END),a.id LIMIT 41 OFFSET ?`).all(offset);
       return { items: rows.slice(0, 40).map(row => ({ ...activityView(row), club_name: row.club_name })),
-        next_offset: rows.length > 40 ? offset + 40 : null };
+        next_offset: rows.length > 40 ? offset + 40 : null, places: activityPlaces };
     },
     adminChangeActivity(id, data) {
       expireActivities();
@@ -341,7 +348,7 @@ export function createStore(activities = [], { database = ':memory:', now = Date
         AND (a.club_id IS NULL OR c.review_status='approved') ORDER BY a.rowid`).all()
         .filter(row => hasActivityRange(row) && (!row.club_id || visibleTo(row.audience, viewer)))
         .map(({ id, name, description, location, startsAt, endsAt, capacity, remaining, club_id }) => (
-          { id, name, description, location, startsAt, endsAt, capacity, remaining, points: activityPoints(id),
+          { id, name, description, location, placeId: campusPlace(location)?.id ?? null, startsAt, endsAt, capacity, remaining, points: activityPoints(id),
             ...(club_id ? { clubId: club_id } : {}) }
         ));
     },
@@ -582,7 +589,7 @@ export function createStore(activities = [], { database = ':memory:', now = Date
           if (registered > (before?.capacity ?? 0)) throw new ClubError('CONFLICT', '已有报名记录，暂时无法恢复');
           if (before) {
             db.prepare(`UPDATE activities SET name=?,description=?,location=?,starts_at=?,ends_at=?,capacity=?,archived=?,version=version+1
-              WHERE id=?`).run(before.name, before.description, before.location, before.starts_at, before.ends_at ?? null,
+          WHERE id=?`).run(before.name, before.description, legacyActivityPlace(before.location, before.name).name, before.starts_at, before.ends_at ?? null,
               before.capacity, before.archived, activityId);
           } else db.prepare('DELETE FROM activities WHERE id=?').run(activityId);
         } else if (before) {

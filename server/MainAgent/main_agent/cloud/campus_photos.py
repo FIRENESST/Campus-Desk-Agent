@@ -14,6 +14,8 @@ from PIL import Image, ImageOps
 from psycopg.errors import UndefinedTable
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..campus_cluster.subskills.campus_street_view import StreetViewUnavailable, load_street_view
+from ..campus_cluster.subskills.walking_routes import walking_places
 from .errors import ServiceError, not_found
 
 
@@ -33,15 +35,15 @@ class PhotoReview(BaseModel):
 
 
 @lru_cache(maxsize=1)
-def _map_features():
+def _map_document():
     root = Path(os.getenv("CAMPUS_NAVIGATION_DIR") or _MAP_ROOT)
-    return json.loads((root / "base_map.geojson").read_text(encoding="utf-8"))["features"]
+    return json.loads((root / "base_map.geojson").read_text(encoding="utf-8"))
 
 
 @lru_cache(maxsize=1)
 def _campus_ring():
     try:
-        boundary = next(item for item in _map_features() if item["properties"]["kind"] == "campus_boundary")
+        boundary = next(item for item in _map_document()["features"] if item["properties"]["kind"] == "campus_boundary")
         return boundary["geometry"]["coordinates"][0]
     except (OSError, ValueError, KeyError, StopIteration, IndexError):
         raise ServiceError(503, "campus_photo_map_unavailable", "暂时无法核对校园点位") from None
@@ -49,11 +51,31 @@ def _campus_ring():
 
 @lru_cache(maxsize=1)
 def _place_names():
-    names = {}
-    for feature in _map_features():
+    base = _map_document()
+    base_points = []
+    for feature in base["features"]:
         geometry = feature["geometry"]
         if geometry["type"] == "Point" and (name := feature["properties"].get("name")):
-            lon, lat = geometry["coordinates"][:2]
+            base_points.append((name, geometry["coordinates"][:2]))
+
+    survey_points = []
+    walk_points = []
+    try:
+        survey_root, catalog = load_street_view()
+        if catalog.campus_id == base.get("metadata", {}).get("campus_id"):
+            survey_points = [(point.name, point.coordinates) for point in catalog.points]
+            walk_points = [(place["name"], place["coordinates"]) for place in walking_places(survey_root, catalog.campus_id)]
+    except StreetViewUnavailable:
+        pass
+
+    # Match the map's marker priority. Keep older coordinates for existing photos.
+    visible = dict(base_points)
+    visible.update(survey_points)
+    for name, coordinates in walk_points:
+        visible.setdefault(name, coordinates)
+    names = {}
+    for landmarks in (visible.items(), base_points, survey_points, walk_points):
+        for name, (lon, lat) in landmarks:
             place = f"{int(lon * 10000 + 0.5)}_{int(lat * 10000 + 0.5)}"
             names.setdefault(place, name)
     return names

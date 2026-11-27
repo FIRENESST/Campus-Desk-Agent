@@ -1,4 +1,5 @@
 import { createCampusPanels } from './panels.js';
+import { activityRouteCard } from './campus-map.js';
 import { bindCampusAvatar } from './campus-avatar.js';
 import { bindChatCompanion } from './chat-companion.js';
 
@@ -29,6 +30,7 @@ const campusAppsDrawer = byId('campus-apps-drawer');
 const campusAppsQuery = byId('campus-apps-query');
 const campusAppButtons = [...campusAppsDrawer.querySelectorAll('[data-campus-panel]')];
 const campusAppTerms = {
+  workshop: '个人插件 大模型 生成 试运行',
   schedule: '课表 上课 任课 授课', 'calendar-sync': '安卓 windows 同步 订阅 to do ics',
   'semester-report': '成绩 学分 分数', activities: '报名 讲座', wechat: '文章 校园日报 微信',
   rumor: '线索 核实', map: '路线 街景 照片 3d', classrooms: '教室 空闲',
@@ -346,10 +348,14 @@ let passwordDialogGeneration = null;
 let mailTimer = 0;
 const mailDeadlines = new Map();
 const resendSeconds = 60;
-const campusPanels = createCampusPanels(api, () => state.user, (claim, publishedOn) => {
+const campusPanels = createCampusPanels(api, () => state.user, (claim, publishedOn, noticeTitle) => {
   setCampusApps(false);
-  query.value = claim ? `请帮我核实这条校园消息是否属实：${claim}${publishedOn ? `\n原消息发布于 ${publishedOn}` : ''}`
-    : '请帮我核实这条校园消息是否属实：';
+  if (noticeTitle) {
+    query.value = `关于${claim}，${publishedOn} 发布的《${noticeTitle}》具体澄清了什么？`;
+  } else {
+    query.value = claim ? `请帮我核实这条校园消息是否属实：${claim}${publishedOn ? `\n原消息发布于 ${publishedOn}` : ''}`
+      : '请帮我核实这条校园消息是否属实：';
+  }
   query.dispatchEvent(new Event('input'));
   query.focus();
 });
@@ -486,11 +492,20 @@ function setCampusApps(open, restoreFocus = false) {
   if (moveFocus) campusAppsToggle.focus({ preventScroll: true });
 }
 
-function openCampusApp(button) {
+async function openCampusApp(button) {
   if (compactCampusApps.matches) setCampusApps(false);
   if (!state.user) {
     loginShortcut = button;
     openAuth('login', '登录后即可使用该校园功能。');
+    return;
+  }
+  if (button.dataset.campusPanel === 'workshop') {
+    try {
+      await api('/v1/workshop/plugins?enabled=1');
+      location.assign('/workshop');
+    } catch (err) {
+      showNotice(err.status === 404 ? '创意工坊将在服务重启后开放。' : err.message);
+    }
     return;
   }
   campusPanels.open(button.dataset.campusPanel, () => {
@@ -500,6 +515,8 @@ function openCampusApp(button) {
 }
 
 function replaceUser(user, preserveDraft = false) {
+  byId('workshop-targets').replaceChildren();
+  byId('workshop-targets').hidden = true;
   hideAvatarGreeting();
   state.generation += 1;
   state.instanceRequest += 1;
@@ -726,6 +743,38 @@ function refreshSelectedInstance() {
   renderRun(state.view);
 }
 
+async function refreshWorkshopTargets(generation) {
+  const handoff = /^#workshop=([0-9a-f-]{36})$/i.exec(location.hash);
+  try {
+    const data = await api('/v1/workshop/plugins?enabled=1');
+    if (generation !== state.generation) return;
+    const group = byId('workshop-targets');
+    const selected = target.value;
+    group.replaceChildren(...data.items.map(plugin => {
+      const option = new Option(plugin.name, 'plugin:' + plugin.id);
+      option.dataset.pluginName = plugin.name;
+      return option;
+    }));
+    group.hidden = !data.items.length;
+    if ([...target.options].some(option => option.value === selected)) target.value = selected;
+    if (!handoff || !state.space || location.hash !== handoff[0]) return;
+    const plugin = await api('/v1/workshop/plugins/' + handoff[1]);
+    if (generation !== state.generation || location.hash !== handoff[0]) return;
+    history.replaceState(null, '', location.pathname + location.search);
+    if (!plugin.enabled || !data.items.some(item => item.id === plugin.id)) {
+      showNotice('请先在创意工坊启用这个插件。');
+      return;
+    }
+    target.value = 'plugin:' + plugin.id;
+    query.value = plugin.manifest.example;
+    renderRun(state.view);
+    query.focus();
+    query.select();
+  } catch (err) {
+    if (handoff && generation === state.generation) showNotice(err.message);
+  }
+}
+
 async function listInstances() {
   if (state.user?.campus_status !== 'ready') return;
   const generation = state.generation;
@@ -736,6 +785,7 @@ async function listInstances() {
     state.instancesLoaded = true;
     state.instances = data.items;
     refreshSelectedInstance();
+    void refreshWorkshopTargets(generation);
   } catch (err) {
     if (generation === state.generation && request === state.instanceRequest) showNotice(err.message, { label: '重试', run: () => {
       showNotice();
@@ -1207,7 +1257,16 @@ function renderMessages(view) {
       const turn = message.run_id ? byRun.get(message.run_id) : turns.at(-1);
       if (turn && turn.runId === message.run_id) turn.answer = turnExcerpt(copy.textContent, 190);
     }
-    body.append(meta, copy);
+    body.append(meta);
+    if (!isUser && message.run_status === 'succeeded' && !message.withdrawal_started_at && Array.isArray(message.walking_routes)) {
+      const folded = view.foldedRoutes ??= new Set();
+      for (const [index, route] of message.walking_routes.entries()) {
+        const key = `${messageKey(message)}/${message.run_attempt || 1}/${index}`;
+        const card = activityRouteCard(route, !folded.has(key), open => open ? folded.delete(key) : folded.add(key));
+        if (card) body.append(card);
+      }
+    }
+    body.append(copy);
     if (message === last && message.run_id && (!pending || pending.runId === message.run_id)) {
       body.append(turnActions(view, message));
     }
@@ -1519,7 +1578,7 @@ async function submitTurn(id, attempt) {
       hideWithdrawnTurn(id, run.id);
       return;
     }
-    if (view && !attempt.runId && query.value.trim() === attempt.data.query) query.value = '';
+    if (view && !attempt.runId && query.value.trim() === (attempt.draft ?? attempt.data.query)) query.value = '';
     watchRun(id, run.id, { attempt: run.attempt });
     if (view && attempt.runId && !terminal.has(run.status)) showProgress(view, run);
     if (view && !attempt.runId) {
@@ -1557,6 +1616,9 @@ async function send() {
   if (!state.space) return openInstance();
   const space = state.space;
   const selectedTarget = target.value;
+  const plugin = target.selectedOptions[0]?.dataset.pluginName;
+  const turnQuery = plugin ? `/插件「${plugin}」 ${text}` : text;
+  if (turnQuery.length > 12000) return status(original, '这段输入加上插件名称超过了单条消息长度，请缩短后发送。', { error: true });
   let view = original;
   if (!view.record) {
     original.creating = true;
@@ -1577,7 +1639,7 @@ async function send() {
     }
   }
   const attempt = {
-    data: { query: text, targets: selectedTarget ? [selectedTarget] : [] },
+    data: { query: turnQuery, targets: selectedTarget && !plugin ? [selectedTarget] : [] }, draft: text,
     key: crypto.randomUUID(), instanceId: space.instance.id,
   };
   state.pending.set(view.record.id, attempt);

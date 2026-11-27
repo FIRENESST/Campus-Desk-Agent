@@ -3,6 +3,7 @@ import { buildSchema, graphql, GraphQLError } from 'graphql';
 import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ClubError, managedActions } from './store.js';
+import { activityPlaces } from './activity-places.js';
 
 const publicDirectory = fileURLToPath(new URL('../public/', import.meta.url));
 
@@ -12,6 +13,7 @@ const schema = buildSchema(`
     name: String!
     description: String!
     location: String!
+    placeId: ID
     startsAt: String!
     endsAt: String!
     capacity: Int!
@@ -101,6 +103,7 @@ function agentActivity(activity) {
     name: activity.name,
     description: activity.description,
     location: activity.location,
+    place_id: activity.placeId,
     starts_at: activity.startsAt,
     ends_at: activity.endsAt,
     capacity: activity.capacity,
@@ -209,7 +212,7 @@ export function createApp({ store, managementToken } = {}) {
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   const idValid = value => typeof value === 'string' && uuid.test(value);
   const clubDirectory = (actorId, viewer) => ({
-    clubs: store.listClubs(actorId, viewer), archive_summary: store.archiveSummary(actorId),
+    clubs: store.listClubs(actorId, viewer), archive_summary: store.archiveSummary(actorId), places: activityPlaces,
   });
   app.get('/managed/clubs', managed, (req, res) => {
     if (!idValid(req.query.actor_id)) return res.status(400).json(agentError(new ClubError('INVALID_ARGUMENT', '账号无效')));
@@ -223,7 +226,7 @@ export function createApp({ store, managementToken } = {}) {
       return res.json(action());
     } catch (error) {
       if (!(error instanceof ClubError)) throw error;
-      const statuses = { INVALID_ARGUMENT: 400, NOT_FOUND: 404, FORBIDDEN: 403, CONFLICT: 409, CLUB_REVIEW_REQUIRED: 403 };
+      const statuses = { INVALID_ARGUMENT: 400, INVALID_ACTIVITY_PLACE: 400, NOT_FOUND: 404, FORBIDDEN: 403, CONFLICT: 409, CLUB_REVIEW_REQUIRED: 403 };
       return res.status(statuses[error.code] || 400).json(agentError(error));
     }
   }

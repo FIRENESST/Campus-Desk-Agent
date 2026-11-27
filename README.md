@@ -75,3 +75,11 @@ py -3.14 -B -m MainProcessManager run
 网页运行 `node --test server/UserWebsite/test/*.test.mjs`。Python 服务在各自目录安装依赖后运行 `python -B -m unittest discover -s tests -q`；CAS 测试使用 `requirements-test.txt`。课表用 `cargo test --locked`，教室用 `dotnet run --project Classroom.Tests`，图书馆用 `.\test.ps1`，社团用 `npm ci && npm test`。MainAgent 的 PostgreSQL 集成测试需显式启用 `CLOUD_TEST_POSTGRES=1`，它创建临时数据库集群。
 
 项目许可证见 [LICENSE](LICENSE)。自带第三方 JavaScript 的许可随 [Markdown 渲染器](client/UIF/vendor/) 和 [二维码组件](server/AndroidAppServer/vendor/) 保留。
+
+## 插件工坊与步行导航
+
+登录校园助手后可打开 /workshop。工坊将描述转换成声明式插件，支持预览和按账号启用。
+新部署请按 PostgreSQL 的迁移说明应用 020_workshop_plugins.sql。
+
+使用步行路线、地点照片和社团活动地点选择时，可在各服务的本地环境设置 CAMPUS_NAVIGATION_DIR。
+目录按功能提供 base_map.geojson、street_view.json 和 walking_routes.json。地图、照片、社团活动和传闻案例由部署方维护。

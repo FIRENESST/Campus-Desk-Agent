@@ -20,12 +20,36 @@ def make_photo(color, padding=0):
 class CampusPhotoTests(test_cloud.CloudPostgresTestCase):
     async def asyncSetUp(self):
         from navigation_fixture import navigation_fixture
-        from main_agent.cloud.campus_photos import _campus_ring, _map_features, _place_names
+        from main_agent.cloud.campus_photos import _campus_ring, _map_document, _place_names
         self.enterContext(navigation_fixture())
-        for cached in (_campus_ring, _map_features, _place_names):
+        for cached in (_campus_ring, _map_document, _place_names):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
         await super().asyncSetUp()
+
+    async def test_review_places_name_walking_landmarks_and_keep_unmarked_points(self):
+        uploader, _ = await self.account()
+        operator = (await self.client.get("/v1/me", headers=uploader)).json()["id"]
+        places = "/v1/campus-view/photo-places"
+        stadium, custom_point = "1105015_355005", "1105016_355005"
+        received = {}
+        for place in (stadium, custom_point):
+            response = await self.client.post(f"{places}/{place}/photos", content=make_photo("navy"), headers={
+                **uploader, "Content-Type": "application/octet-stream", "Idempotency-Key": "point-" + place,
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            received[place] = response.json()["id"]
+
+        pending = await _execute(self.app_dsn, "photo_review_places", {"status": "pending", "offset": 0})
+        stadium_group = {"place": stadium, "name": "测试体育场", "photo_count": 1}
+        self.assertEqual(pending["items"], [
+            stadium_group, {"place": custom_point, "name": None, "photo_count": 1},
+        ])
+
+        await _execute(self.app_dsn, "photo_review", {"actor": "web:" + operator, "id": received[stadium],
+                                                    "payload": {"version": 1, "status": "approved"}})
+        approved = await _execute(self.app_dsn, "photo_review_places", {"status": "approved", "offset": 0})
+        self.assertEqual(approved["items"], [stadium_group])
 
     async def test_original_photo_upload_allows_exactly_20_mb(self):
         headers, _ = await self.account()

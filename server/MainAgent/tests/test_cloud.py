@@ -656,7 +656,7 @@ class CloudIntegrationTests(CloudPostgresTestCase):
                 "009_campus_profiles.sql", "010_campus_access_rules.sql", "011_campus_photos.sql",
                 "012_library_loan_periods.sql", "013_campus_photo_moderation.sql", "014_gym_slots.sql",
                 "015_calendar_subscriptions.sql", "016_microsoft_todo.sql", "017_personal_schedule.sql",
-                "018_wechat_following.sql", "019_demo_accounts.sql",
+                "018_wechat_following.sql", "019_demo_accounts.sql", "020_workshop_plugins.sql",
             ])
             self.assertEqual(await asyncio.to_thread(migrate, dsn), [])
             with psycopg.connect(dsn) as connection:

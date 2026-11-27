@@ -46,6 +46,7 @@ from .microsoft_graph import MicrosoftGraph
 from .microsoft_todo import AuthorizationFinish, MicrosoftTodo
 from .personal_schedule import EventUpdate, NewEvent, PersonalEvents, calendar_window
 from .wechat_following import WeChatFollowInput, change_wechat_follow, following_feed
+from .workshop import GeneratePlugin, PluginState, PluginWorkshop, PreviewPlugin, catalog as workshop_catalog
 from .minta_clubs import ClubCommand, PurgeArchive, PurgeArchives, change_club, change_club_archive, list_clubs, purge_club_archives
 from .minta_chat import CampusChat
 from .minta_operations import CampusOperations, OperationInput, campus_catalog
@@ -304,7 +305,7 @@ ACCEPTED = {"message": "如果该邮箱符合条件，你将收到后续操作�
 
 
 def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_provider=None,
-               minta_gateway=None, teacher_credentials=None, todo_transport=None):
+               minta_gateway=None, teacher_credentials=None, todo_transport=None, workshop_model=None):
     @asynccontextmanager
     async def lifespan(app):
         config = settings or Settings.from_env()
@@ -338,6 +339,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
             app.state.campus_ops = CampusOperations(db, teacher_credentials or TeacherCredentialClient(credential_http),
                                                     minta_gateway, access=app.state.campus_access)
             app.state.turn_withdrawal = TurnWithdrawal(app.state.campus_ops)
+            workshop = app.state.workshop = PluginWorkshop(db, workshop_model)
             app.state.microsoft_todo = None
             if config.todo_client_id:
                 todo_http = await resources.enter_async_context(httpx2.AsyncClient(
@@ -358,6 +360,7 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
                     logging.getLogger(__name__).warning("Microsoft To Do 需要先执行 PostgreSQL 迁移 016_microsoft_todo.sql")
             if engine is None:
                 llm = await resources.enter_async_context(connect_llm_server())
+                workshop.model = llm
                 feedback = None
                 if config.routing_data_dir:
                     port = config.routing_embedding_port
@@ -366,7 +369,8 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
                 campus_chat = CampusChat(app.state.campus_ops, app.state.auth)
                 registrations = await campus_chat.registered_actions()
                 logging.getLogger(__name__).info("启动时发现 %d 项已登记的 MINTA 办理动作", len(registrations))
-                engine = CampusRunner.with_model(llm, routing_feedback=feedback, campus_chat=campus_chat)
+                engine = CampusRunner.with_model(llm, routing_feedback=feedback, campus_chat=campus_chat,
+                                                 workshop=workshop)
                 await asyncio.to_thread(publish_default_capabilities)
             elif hasattr(engine, "aclose"):
                 resources.push_async_callback(engine.aclose)
@@ -592,6 +596,41 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
         else:
             data = await following_feed(state.db, who.user_id, request.query_params)
         return JSON(data, headers={"Cache-Control": "no-store"})
+
+    async def workshop_plugins(request):
+        who = await principal(request)
+        workshop = request.app.state.workshop
+        if request.method == "GET":
+            if request.query_params.get("enabled") == "1":
+                return JSON({"items": await workshop.listing(who.user_id, enabled_only=True)})
+            return JSON({"items": await workshop.listing(who.user_id), "catalog": workshop_catalog()})
+        who.require_member()
+        data = await body(request, GeneratePlugin)
+        key = idempotency_key(request)
+        await request.app.state.auth.rate_limit("workshop.generate", str(who.user_id), 12, 600)
+        return JSON(await workshop.generate(who.user_id, data.brief, key), status_code=201)
+
+    async def workshop_plugin(request):
+        who = await principal(request)
+        workshop = request.app.state.workshop
+        plugin_id = uuid_arg(request.path_params["plugin_id"])
+        if request.method == "GET":
+            return JSON(await workshop.get(who.user_id, plugin_id))
+        who.require_member()
+        if request.method == "DELETE":
+            await workshop.remove(who.user_id, plugin_id)
+            return Response(status_code=204)
+        data = await body(request, PluginState)
+        return JSON(await workshop.change(who.user_id, plugin_id, data.enabled))
+
+    async def workshop_preview(request):
+        who = await principal(request)
+        who.require_member()
+        data = await body(request, PreviewPlugin)
+        state = request.app.state
+        result = await state.workshop.preview(who, uuid_arg(request.path_params["plugin_id"]),
+                                              data.query, idempotency_key(request), state.store)
+        return JSON(result, status_code=202)
 
     async def minta_catalog(request):
         who = await principal(request, onboarding=True)
@@ -1055,6 +1094,9 @@ def create_app(settings=None, *, database=None, runner=None, mailer=None, sso_pr
         Route("/v1/minta/catalog/{service}", minta_catalog),
         Route("/v1/minta/timetable", minta_timetable),
         Route("/v1/campus-digest/wechat/following", wechat_following, methods=["GET", "PUT"]),
+        Route("/v1/workshop/plugins", workshop_plugins, methods=["GET", "POST"]),
+        Route("/v1/workshop/plugins/{plugin_id}", workshop_plugin, methods=["GET", "PATCH", "DELETE"]),
+        Route("/v1/workshop/plugins/{plugin_id}/preview", workshop_preview, methods=["POST"]),
         Route("/v1/minta/teacher-credential", teacher_credential),
         Route("/v1/minta/clubs", minta_clubs, methods=["GET", "POST"]),
         Route("/v1/instances/{instance_id}", instance, methods=["GET", "PATCH", "DELETE"]),

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import httpx2
 
-from main_agent import Message, ToolCall, UnavailableToolError
+from main_agent import AgentError, Message, ToolCall, UnavailableToolError
 from main_agent.campus_cluster import AgentId, AgentTask, build_campus_cluster
 from main_agent.campus_cluster.agents.rumor_assessment import RumorVerdictCheck
 from main_agent.campus_cluster.capabilities import default_capability_catalog
@@ -20,7 +20,7 @@ from main_agent.reliability.prompts import REVIEW_INSTRUCTIONS
 CLAIM_ID = "a" * 32
 CLAIM = "听说明天全校停课。"
 SOURCE = {
-    "relation": "supported", "url": "https://office.campus.example.test/notices/fixture",
+    "relation": "supported", "url": "https://campus.example.test/notices/fixture-1114",
     "published": "2026-11-14", "quote": "11 月 15 日全校暂停线下课程。", "provenance": "official_article",
 }
 ASSESSMENT = {
@@ -61,7 +61,7 @@ class CampusRumorSkillTests(unittest.IsolatedAsyncioTestCase):
 
         def upstream(request):
             requests.append(request)
-            if request.url.path == "/api/assess":
+            if request.url.path == "/internal/rumor-assessment":
                 return httpx2.Response(200, json=ASSESSMENT)
             if request.url.path.startswith("/internal/rumor-review/"):
                 return httpx2.Response(404)
@@ -81,7 +81,7 @@ class CampusRumorSkillTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result.status, "success")
         self.assertEqual([str(r.url) for r in requests], [
-            "http://127.0.0.1:8107/api/assess", "http://127.0.0.1:8107/internal/rumor-review/" + CLAIM_ID,
+            "http://127.0.0.1:8107/internal/rumor-assessment", "http://127.0.0.1:8107/internal/rumor-review/" + CLAIM_ID,
             "http://127.0.0.1:8107/api/rumor_sources/" + CLAIM_ID,
         ])
         self.assertEqual([r.method for r in requests], ["POST", "GET", "POST"])
@@ -102,7 +102,7 @@ class CampusRumorSkillTests(unittest.IsolatedAsyncioTestCase):
 
         def upstream(request):
             calls.append(request.url.path)
-            if request.url.path == "/api/assess":
+            if request.url.path == "/internal/rumor-assessment":
                 return httpx2.Response(200, json=ASSESSMENT)
             self.assertEqual((request.method, request.url.path), ("GET", "/internal/rumor-review/" + CLAIM_ID))
             return httpx2.Response(200, json={"id": CLAIM_ID, "verdict": "supported", "sources": [saved_source]})
@@ -134,7 +134,7 @@ class CampusRumorSkillTests(unittest.IsolatedAsyncioTestCase):
             side_effect=lambda **kwargs: original(**kwargs, transport=httpx2.MockTransport(upstream)),
         ):
             output = await runner.run(ExecutionContext(uuid4(), uuid4(), uuid4(), uuid4(), "听说明天全校停课，是真的吗？", (), ()))
-        self.assertEqual(calls, ["/api/assess", "/internal/rumor-review/" + CLAIM_ID])
+        self.assertEqual(calls, ["/internal/rumor-assessment", "/internal/rumor-review/" + CLAIM_ID])
         self.assertEqual(output.steps[0]["agent_id"], AgentId.RUMOR_ASSESSMENT.value)
         self.assertEqual(output.content, answer + "\n" + SOURCE["url"])
 
@@ -159,3 +159,63 @@ class CampusRumorSkillTests(unittest.IsolatedAsyncioTestCase):
         checker = RumorVerdictCheck()
         self.assertEqual(checker.check(ReviewContext((), (), (evidence,), "结论为有证据支持"))[0].code, "missing_evidence")
         self.assertFalse(checker.check(ReviewContext((), (), (evidence,), "结论为证据不足")))
+
+    async def test_archived_comparison_is_used_before_online_search(self):
+        paths = []
+        notice = {**SOURCE, "title": "关于教学安排的通知"}
+
+        def upstream(request):
+            paths.append(request.url.path)
+            if request.url.path == "/internal/rumor-assessment":
+                return httpx2.Response(200, json={
+                    **ASSESSMENT, "official_notices": [notice, {**notice, "url": "https://example.com/post"}],
+                    "case_verification": [{"key": CLAIM_ID, "status": "supported", "evidence": [SOURCE]}],
+                })
+            return httpx2.Response(404)
+
+        original = httpx2.AsyncClient
+        with patch.dict(os.environ, MAIN_AGENT_RUMOR_USER="app-test", MAIN_AGENT_RUMOR_PASSWORD="p" * 42), patch(
+            "main_agent.campus_cluster.subskills.rumor_assessment.httpx2.AsyncClient",
+            side_effect=lambda **kwargs: original(**kwargs, transport=httpx2.MockTransport(upstream)),
+        ):
+            result = await self.client(AgentId.RUMOR_ASSESSMENT).call_tool(CAMPUS_RUMOR.name, {"text": CLAIM})
+        payload = json.loads(result.content)
+        self.assertEqual(paths, ["/internal/rumor-assessment", "/internal/rumor-review/" + CLAIM_ID])
+        self.assertEqual([n["url"] for n in payload["official_notices"]], [SOURCE["url"]])
+        self.assertEqual(payload["verification"][0]["state"], "supported")
+
+    async def test_notice_reaches_main_answer_when_no_verdict_matches(self):
+        question = "校园网收费的官方澄清说了什么？"
+        notice = {"title": "关于校园网恢复计量计费的通知", "published": "2026-10-29",
+                  "url": "https://campus.example.test/notices/fixture-1029",
+                  "quote": "通过校园网访问校内资源不计流量、不计费。", "provenance": "official_article"}
+
+        def upstream(request):
+            self.assertEqual(request.url.path, "/internal/rumor-assessment")
+            return httpx2.Response(200, json={**ASSESSMENT, "kind": "discussion", "claims": [],
+                                              "official_notices": [notice], "case_verification": []})
+
+        class Model:
+            async def complete(self, messages, tools):
+                if messages[0].content.startswith(REVIEW_INSTRUCTIONS):
+                    review = json.loads(messages[-1].content)
+                    return Message("assistant", json.dumps({
+                        "rule_checks": [{"rule_id": rule["id"], "status": "pass", "reason": "符合"}
+                                        for rule in review["rules"]], "claims": [], "issues": [],
+                    }))
+                if any(message.content == MAIN_ANSWER_INSTRUCTIONS for message in messages):
+                    raise AgentError("test final writer unavailable")
+                if messages[-1].role == "tool":
+                    return Message("assistant", "结论为证据不足\n有一份说明可查。")
+                return Message("assistant", tool_calls=[ToolCall("assess", CAMPUS_RUMOR.name, {"text": question})])
+
+        runner = CampusRunner.with_model(Model(), skills_factory=lambda _: SkillRegistry({AgentId.RUMOR_ASSESSMENT: (CAMPUS_RUMOR,)}))
+        original = httpx2.AsyncClient
+        with patch.dict(os.environ, MAIN_AGENT_RUMOR_USER="app-test", MAIN_AGENT_RUMOR_PASSWORD="p" * 42), patch(
+            "main_agent.campus_cluster.subskills.rumor_assessment.httpx2.AsyncClient",
+            side_effect=lambda **kwargs: original(**kwargs, transport=httpx2.MockTransport(upstream)),
+        ):
+            output = await runner.run(ExecutionContext(uuid4(), uuid4(), uuid4(), uuid4(), question, (), ()))
+        self.assertEqual(output.result_status, "partial", (output.content, output.steps))
+        for field in ("published", "quote", "url"):
+            self.assertIn(notice[field], output.content)

@@ -4,12 +4,12 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from navigation_fixture import navigation_fixture
 
-from main_agent import UnavailableToolError
+from navigation_fixture import navigation_fixture
+from main_agent import Message, UnavailableToolError
 from main_agent.campus_cluster import AgentId, AgentTask, build_campus_cluster
 from main_agent.campus_cluster.subskills.campus_street_view import (
-    StreetViewInput, StreetViewUnavailable, load_street_view, resolve_street_view, street_view_media,
+    StreetViewInput, StreetViewUnavailable, campus_walk_request, load_street_view, resolve_street_view, street_view_media,
 )
 
 
@@ -76,9 +76,41 @@ class StreetViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CampusWalkingTests(unittest.TestCase):
+    def test_room_numbers_resolve_to_their_mapped_building(self):
+        self.enterContext(navigation_fixture())
+        with patch.dict(os.environ, {"CAMPUS_STREET_VIEW_DIR": ""}):
+            root, catalog = load_street_view()
+            self.assertEqual(campus_walk_request("西门到48教301怎么走？"), {"start": "西门", "destination": "48教301"})
+        building = resolve_street_view(catalog, StreetViewInput(start="西门", destination="教学楼"), root)
+        for name in ("48教301", "４８号楼 ３０１室", "教学楼 3层 301教室"):
+            with self.subTest(name=name):
+                route = resolve_street_view(catalog, StreetViewInput(start="西门", destination=name), root)
+                self.assertEqual(route["status"], "walking_route")
+                self.assertEqual(route["destination"]["name"], "教学楼")
+                self.assertEqual(route["destination"]["room"], "301")
+                self.assertEqual(route["path"], building["path"])
+        for name in ("西门301", "校外的48教301", "48教301旁的小卖部"):
+            with self.subTest(name=name):
+                self.assertEqual(resolve_street_view(catalog, StreetViewInput(start="西门", destination=name), root)["status"], "no_match")
+
+    def test_named_walk_keeps_other_intents_and_unrelated_turns_with_the_router(self):
+        self.enterContext(navigation_fixture())
+        with patch.dict(os.environ, {"CAMPUS_STREET_VIEW_DIR": ""}):
+            question = "从图书馆到校门怎么走？"
+            history = (Message("user", question), Message("assistant", "到西门、北门还是南门？"))
+            self.assertEqual(campus_walk_request(question), {"start": "图书馆", "destination": "校门"})
+            self.assertEqual(campus_walk_request("南门吧", history), {"start": "图书馆", "destination": "南门"})
+            for query in ("从西门到图书馆怎么走，顺便借本书", "西门到图书馆怎么走？图书馆几点开？",
+                          "帮我借一本《围城》", "从北京西站到图书馆怎么走？", "翻译：从西门到图书馆怎么走？", "南门"):
+                with self.subTest(query=query):
+                    self.assertIsNone(campus_walk_request(query))
+            self.assertIsNone(campus_walk_request("南门", (*history, Message("user", "我想借书"), Message("assistant", "哪本书？"))))
+
     def test_synthetic_routes_connect_the_three_gates_to_the_library(self):
         self.enterContext(navigation_fixture())
-        root, catalog = load_street_view()
+        with patch.dict(os.environ):
+            os.environ.pop("CAMPUS_STREET_VIEW_DIR", None)
+            root, catalog = load_street_view()
         ambiguous = resolve_street_view(catalog, StreetViewInput(start="校门", destination="阅览室"), root)
         self.assertEqual(ambiguous["status"], "ambiguous")
         self.assertCountEqual(ambiguous["candidates"], ["北门", "西门", "南门"])

@@ -1,5 +1,5 @@
 const feedPath = '/v1/campus-rumor';
-const labels = { supported: '已核实', refuted: '已辟谣' };
+const labels = { supported: '已核实', refuted: '已辟谣', official_notice: '官方说明' };
 
 function element(tag, className, text) {
   const item = document.createElement(tag);
@@ -89,7 +89,7 @@ export const campusRumorPanel = {
   render(data, ui, options) {
     const content = element('div', 'rumor-panel');
     const pending = section('近期热点 · 待核实', 'rumor-section');
-    const confirmed = section('官方辟谣与已核实事实', 'rumor-section');
+    const confirmed = section('官方说明与核实结果', 'rumor-section');
     const sections = element('div', 'rumor-columns');
     if (!data.pending.length) pending.append(element('p', 'rumor-meta', '近 14 天暂无可公开的待核线索。'));
     for (const row of data.pending) {
@@ -99,17 +99,18 @@ export const campusRumorPanel = {
         makeButton('问传传', () => ui.askRumor(row.claim, row.published_on)));
       pending.append(item);
     }
-    if (!data.confirmed.length) confirmed.append(element('p', 'rumor-meta', '近 14 天暂无附官方来源的复核结论。'));
+    if (!data.confirmed.length) confirmed.append(element('p', 'rumor-meta', '暂无附官方来源的说明或复核结论。'));
     for (const row of data.confirmed) {
       if (!labels[row.verdict]) continue;
       const item = element('article', 'rumor-entry');
-      item.append(element('span', 'rumor-tag confirmed', labels[row.verdict]), element('h4', '', row.title),
-        element('p', 'rumor-meta', `复核日期 ${row.reviewed_on}`));
+      item.append(element('span', 'rumor-tag confirmed', labels[row.verdict]), element('h4', '', row.title));
+      if (row.reviewed_on) item.append(element('p', 'rumor-meta', `复核日期 ${row.reviewed_on}`));
       for (const proof of row.sources) {
         const source = officialSource(proof);
         if (source) item.append(source);
       }
-      item.append(makeButton('问传传', () => ui.askRumor(row.claim, row.published_on)));
+      item.append(makeButton('问传传', () => ui.askRumor(row.claim, row.published_on,
+        row.verdict === 'official_notice' ? row.title : undefined)));
       confirmed.append(item);
     }
     sections.append(pending, confirmed);

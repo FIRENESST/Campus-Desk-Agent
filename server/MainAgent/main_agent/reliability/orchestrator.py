@@ -109,7 +109,7 @@ class ReliableAgent:
         self.final_repair_instruction = final_repair_instruction
 
     async def run(
-        self, messages: list[Message], *, references: Sequence[Evidence] = ()
+        self, messages: list[Message], *, references: Sequence[Evidence] = (), initial_tool_call: ToolCall | None = None
     ) -> ReliabilityResult:
         if not isinstance(messages, list) or not messages or any(
             not isinstance(message, Message)
@@ -127,7 +127,7 @@ class ReliableAgent:
         runtime = RunRuntime(self.config)
         try:
             async with asyncio.timeout(self.config.total_timeout):
-                return await self._run(original, reference_items, runtime)
+                return await self._run(original, reference_items, runtime, initial_tool_call)
         except asyncio.CancelledError as exc:
             runtime.transition("cancelled")
             exc.snapshot = runtime.snapshot()
@@ -143,7 +143,7 @@ class ReliableAgent:
             raise
 
     async def _run(
-        self, original: list[Message], references: tuple[Evidence, ...], runtime: RunRuntime
+        self, original: list[Message], references: tuple[Evidence, ...], runtime: RunRuntime, initial_tool_call: ToolCall | None
     ) -> ReliabilityResult:
         config = self.config
         runtime.transition("generation")
@@ -176,6 +176,7 @@ class ReliableAgent:
         )
         generated = await agent.run(
             generation_messages, final_draft_instruction=FINAL_DRAFT_INSTRUCTIONS if self.finalize_on_tool_limit else None,
+            initial_tool_call=initial_tool_call,
         )
         answer = generated[-1].content
         trace = deepcopy(generated[len(generation_messages):-1])

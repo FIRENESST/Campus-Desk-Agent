@@ -241,7 +241,7 @@
               <textarea id="query" name="query" maxlength="12000" rows="2" placeholder="问问校园助手…"></textarea>
               <div class="composer-controls">
                 <label class="select-wrap route-select">
-                  <span class="sr-only">建议协作角色</span>
+                  <span class="sr-only">选择协作角色或个人插件</span>
                   <svg aria-hidden="true"><use href="#i-stack"></use></svg>
                   <select id="target">
                     <option value="">由助手决定</option>
@@ -249,6 +249,7 @@
                     <option value="information_search">信息搜寻</option>
                     <option value="campus_services">校园服务</option>
                     <option value="rumor_assessment">谣言判别</option>
+                    <optgroup id="workshop-targets" label="我的插件" hidden></optgroup>
                   </select>
                   <svg class="select-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
                 </label>
@@ -284,6 +285,9 @@
             <input type="search" id="campus-apps-query" aria-controls="campus-apps-list" placeholder="搜索应用" autocomplete="off">
           </label>
           <div class="campus-apps-list" id="campus-apps-list">
+            <button class="outline-button" type="button" data-campus-panel="workshop">
+              <svg aria-hidden="true"><use href="#i-stack"></use></svg>创意工坊
+            </button>
             <button class="outline-button" type="button" data-campus-panel="schedule" aria-haspopup="dialog">
               <svg aria-hidden="true"><use href="#i-calendar"></use></svg>个人日程
             </button>

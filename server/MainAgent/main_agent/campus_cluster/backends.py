@@ -3,10 +3,10 @@
 import json
 from collections.abc import Callable, Collection
 from copy import copy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from ..composite import CompositeToolClient
-from ..core import LLMClient, Message, ToolRoundLimitExceeded
+from ..core import LLMClient, Message, ToolCall, ToolRoundLimitExceeded
 from ..reliability import (
     BudgetExceeded, InvalidReviewError, ReliabilityTimeoutError, ReliableAgent, Reviewer, ToolEvidenceRetriever,
     VerificationFailed,
@@ -15,6 +15,7 @@ from ..reliability.tools import ToolGuard
 from .contracts import AgentId, AgentReply, AgentTask, ClusterError, RumorVerdict, Status
 from .continuity import CONVERSATION_CONTINUITY, campus_clock_message, resolved_query_message
 from .skills import SkillClient, SkillRegistry
+from .subskills.campus_street_view import CAMPUS_STREET_VIEW, campus_walk_request
 
 
 def _skill_guard(client: SkillClient, guard: ToolGuard | None) -> ToolGuard:
@@ -76,6 +77,19 @@ class ReliableAgentBackend:
             agent.retriever = retriever if retriever.allowed_tools else None
         return agent
 
+    async def run_read_only(self, task: AgentTask, names: Collection[str]) -> AgentReply:
+        """Narrow this specialist for one personal plugin without changing its next task."""
+        requested = frozenset(names)
+        if self.skills is None:
+            return AgentReply(Status.NEEDS_CONFIGURATION, "当前实例未配置插件工具。")
+        permitted = self.skills.bind(task, allowed_tools=self.agent.allowed_tools, read_only=True).names
+        if not requested.issubset(permitted):
+            return AgentReply(Status.NEEDS_CONFIGURATION, "插件所需的校园工具当前不可用。")
+        scoped = copy(self)
+        scoped.agent = copy(self.agent)
+        scoped.agent.allowed_tools = requested
+        return await scoped.run(task)
+
     async def run(self, task: AgentTask) -> AgentReply:
         if task.profile.id == AgentId.RUMOR_ASSESSMENT and self.rumor_verdict_parser is None:
             return AgentReply(Status.NEEDS_CONFIGURATION, reason="rumor_verdict_parser_not_configured")
@@ -97,8 +111,15 @@ class ReliableAgentBackend:
         if task.resolved_query:
             messages.append(resolved_query_message(task.resolved_query))
         messages.append(Message("user", task.query))
+        first_call = None
+        if task.profile.id == AgentId.CAMPUS_INTRODUCTION and CAMPUS_STREET_VIEW.name in agent.allowed_tools:
+            if endpoints := campus_walk_request(task.query, task.history):
+                first_call = ToolCall("campus-walk", CAMPUS_STREET_VIEW.name, endpoints)
+                # Pass the paired lookup through the usual guards, budget and execution record.
+                agent.config = replace(agent.config, max_tool_rounds=min(1, agent.config.max_tool_rounds))
+                agent.finalize_on_tool_limit = True
         try:
-            result = await agent.run(messages, references=task.evidence)
+            result = await agent.run(messages, references=task.evidence, initial_tool_call=first_call)
         except (BudgetExceeded, ToolRoundLimitExceeded) as exc:
             if task.profile.id != AgentId.CAMPUS_INTRODUCTION or (
                 isinstance(exc, BudgetExceeded) and exc.resource not in {"tool_calls", "tool_calls_per_batch"}

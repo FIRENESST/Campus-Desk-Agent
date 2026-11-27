@@ -830,6 +830,7 @@ class ClubActivity(CatalogItem):
     name: str
     description: str
     location: str
+    place_id: str | None = None
     starts_at: ActivityTimestamp
     ends_at: ActivityTimestamp
     capacity: Annotated[int, Field(ge=0)]

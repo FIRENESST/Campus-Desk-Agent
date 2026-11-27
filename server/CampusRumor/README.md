@@ -20,3 +20,10 @@ if ($LASTEXITCODE -eq 0) { git -C $package -c core.autocrlf=false apply --whites
 ```
 
 检查通过后，补丁只更新 `xhs_client.py`、`app/core/xhs.py` 和 `app/web/static/radar.js`。需要在新部署中使用它时，把 `CAMPUS_RUMOR_DIR` 指向该目录，再按前面的接入步骤配置。
+
+## 官方说明与历史核验
+
+学生端合并近期人工复核和带有官方来源的历史案例。外部传闻服务可在自己的数据目录提供
+人工标注索引 dataset/index.json 和对应案例的 text/official_notice.txt。接入层会校验来源、
+日期和标签，并向 MainAgent 返回相关公告及可核对的复核结论。MainAgent 使用操作员凭据访问该服务，
+并通过 CLOUD_RUMOR_OFFICIAL_DOMAINS 和 CLOUD_RUMOR_OFFICIAL_WEIBO_IDS 配置可信来源。

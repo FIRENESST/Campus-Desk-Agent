@@ -5,6 +5,7 @@ import re
 from datetime import date, timedelta
 from urllib.parse import urlsplit
 
+from . import official_cases
 
 _LIMIT = 5
 _PUBLISHED_STATUSES = {"verified_true": "supported", "verified_false": "refuted"}
@@ -157,4 +158,16 @@ def student_feed():
     for key, item in items.items():
         item["heat"] = round(sum(heat_by_copy[key].values()), 1)
     pending = sorted(items.values(), key=lambda item: (item["heat"], item["last_seen"]), reverse=True)
-    return {"pending": pending[:_LIMIT], "confirmed": list(confirmed.values())[:_LIMIT]}
+    published = list(confirmed.values())
+    shown_urls = {source["url"] for row in published for source in row["sources"]}
+    for case in official_cases.records():
+        if case["url"] in shown_urls:
+            continue
+        shown_urls.add(case["url"])
+        published.append({
+            "id": case["url"], "verdict": "official_notice", "title": case["title"],
+            "claim": case["event"], "published_on": case["published"],
+            "sources": [official_cases.public_notice(case)],
+        })
+    published.sort(key=lambda item: item.get("reviewed_on") or item["published_on"], reverse=True)
+    return {"pending": pending[:_LIMIT], "confirmed": published[:_LIMIT]}

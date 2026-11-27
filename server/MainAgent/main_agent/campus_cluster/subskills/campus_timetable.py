@@ -89,6 +89,7 @@ class CampusTimetableInput(SkillInput):
     start_time: str = Field(default="00:00", pattern=CLOCK_PATTERN, description="每天查询的起始钟点，HH:MM")
     end_time: str = Field(default="24:00", pattern=END_CLOCK_PATTERN, description="每天查询的结束钟点，HH:MM")
     target: str = Field(default="", max_length=120, description="名称或编号。查校园活动时也可传活动简介中的关键词")
+    walk_from: str | None = Field(default=None, max_length=80, description="用户询问去活动的走法时填写其出发地。尚未提供起点时填空字符串，仅查活动资料时省略")
     booking_type: Literal["gym", "classroom"] | None = Field(default=None, description="在个人日程中只查本人仍有效的场馆或教室预约")
     all_dates: bool = Field(default=False, description="查询全部已登记校园活动且不限制日期时使用")
     available_only: bool = Field(default=False, description="只列空闲时段、仍有名额的活动或有可借副本的书")
@@ -129,6 +130,7 @@ class CampusTimetableInput(SkillInput):
         if "service" in changes or changes.keys() - cls.model_fields.keys():
             raise ValueError("查询条件不适用")
         fields = {**recent[index - 1], "page": 1}
+        fields.pop("walk_from", None)
         if "date" in changes:
             fields.pop("end_date", None)
             fields.pop("all_dates", None)
@@ -153,6 +155,8 @@ class CampusTimetableInput(SkillInput):
 
     @model_validator(mode="after")
     def validate_window(self):
+        if self.walk_from is not None and self.service not in ACTIVITY_SERVICES:
+            raise ValueError("只有校园活动可以按活动地点接续步行导航")
         if self.start_time >= self.end_time:
             raise ValueError("时段结束须晚于开始")
         if self.date is None and self.end_date is not None:

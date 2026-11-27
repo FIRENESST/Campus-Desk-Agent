@@ -21,7 +21,7 @@ export function createCampusPhotoGallery(element, request, panelSignal, unavaila
   more.type = 'button';
   more.hidden = true;
   const form = element('form', 'map-photo-form');
-  const label = element('label', 'panel-select', `为此地点投稿照片（每张最多 ${maxUploadMb} MB）`);
+  const label = element('label', 'panel-select', `为此地点投稿照片（JPG、PNG 或 WebP，每张最多 ${maxUploadMb} MB）`);
   const file = element('input');
   file.type = 'file';
   file.accept = 'image/jpeg,image/png,image/webp';
@@ -145,13 +145,18 @@ export function createCampusPhotoGallery(element, request, panelSignal, unavaila
       feedback.textContent = `请选择一张不超过 ${maxUploadMb} MB 的照片。`;
       return;
     }
-    uploadKey ??= crypto.randomUUID();
     file.disabled = submit.disabled = true;
     form.setAttribute('aria-busy', 'true');
     feedback.textContent = '正在提交照片…';
     try {
+      // getRandomValues is also available on campus LAN HTTP pages.
+      uploadKey ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte =>
+        byte.toString(16).padStart(2, '0')).join('');
       const result = await request(selection.path, { method: 'POST', upload, key: uploadKey, signal: panelSignal });
       if (selection !== current || panelSignal.aborted) return;
+      if (typeof result?.id !== 'string' || !['pending', 'approved', 'rejected'].includes(result.status)) {
+        throw new Error('暂时无法确认投稿结果，请重试。');
+      }
       feedback.textContent = result.status === 'approved' ? '这张照片已发布。'
         : result.status === 'rejected' ? '这张照片未通过审核。' : '已提交审核。通过后会出现在这个地点的相册中。';
       form.reset();

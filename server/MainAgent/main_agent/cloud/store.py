@@ -11,7 +11,10 @@ from .errors import ServiceError, not_found
 RUN_FIELDS = ("r.id,r.conversation_id,r.status,r.result_status,r.error_message,r.created_at,r.started_at,"
               "r.finished_at,r.cancel_requested_at,r.attempt,r.withdrawn_at,r.withdrawal_started_at")
 MESSAGE_FIELDS = ("m.id,m.conversation_id,m.run_id,m.role,m.content,m.created_at,r.status AS run_status,"
-                  "r.attempt AS run_attempt,r.withdrawal_started_at")
+                  "r.attempt AS run_attempt,r.withdrawal_started_at,"
+                  "CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.withdrawn_at IS NULL THEN "
+                  "(SELECT jsonb_agg(a.payload ORDER BY a.id) FROM run_artifacts a "
+                  "WHERE a.run_id=r.id AND a.kind='walking_route') END AS walking_routes")
 ACTIVE_RUNS = {"queued", "running"}
 
 
@@ -403,6 +406,10 @@ class PostgresStore:
                 CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s
                     THEN r.result_status END AS reply_status,
                 CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s THEN (
+                    SELECT a.payload FROM run_artifacts a WHERE a.run_id=r.id AND a.kind='activity_navigation'
+                    ORDER BY a.id DESC LIMIT 1
+                ) END AS activity_navigation,
+                CASE WHEN m.role='assistant' AND r.status='succeeded' AND r.finished_at<=%s THEN (
                     SELECT jsonb_agg(jsonb_build_object('service', a.payload->'service',
                                          'rows', a.payload->'rows', 'query', a.payload->'query',
                                          'date', a.payload->'date', 'end_date', a.payload->'end_date', 'page', a.payload->'page',
@@ -448,7 +455,7 @@ class PostgresStore:
                 AND m.run_id IS DISTINCT FROM %s AND (%s::bigint IS NULL OR m.id<%s)
                 ORDER BY m.id DESC LIMIT 40""",
                 (context["created_at"], context["created_at"], context["created_at"], context["created_at"],
-                 context["created_at"], context["created_at"],
+                 context["created_at"], context["created_at"], context["created_at"],
                  context["conversation_id"], context["run_id"],
                  context["turn_start"], context["turn_start"]),
             ).fetchall()

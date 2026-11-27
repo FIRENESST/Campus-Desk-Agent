@@ -18,9 +18,14 @@ def navigation_fixture():
             {"id": "west-gate", "name": "西门", "node": "west"},
             {"id": "south-gate", "name": "南门", "node": "south"},
             {"id": "library", "name": "图书馆", "aliases": ["阅览室"], "node": "library"},
+            {"id": "teaching", "name": "教学楼", "aliases": ["48教", "48号楼"], "node": "teaching"},
+            {"id": "lab", "name": "实验楼", "node": "lab"},
+            {"id": "museum", "name": "教学展馆", "node": "museum"},
+            {"id": "sports-field", "name": "测试体育场", "node": "sports"},
         ]
         nodes = {"north": [110.5005, 35.501], "west": [110.5, 35.5], "south": [110.5005, 35.499],
-                 "junction": [110.5005, 35.5], "library": [110.5010, 35.5001]}
+                 "junction": [110.5005, 35.5], "library": [110.5010, 35.5001], "teaching": [110.5011, 35.5002],
+                 "lab": [110.5009, 35.5004], "museum": [110.5008, 35.5007], "sports": [110.5015, 35.5005]}
         source = "https://campus.example.test/maps/fixture"
         connections = [
             {"from_node": node, "to_node": "junction", "path": [nodes[node], nodes["junction"]],
@@ -30,6 +35,12 @@ def navigation_fixture():
         connections.append({"from_node": "junction", "to_node": "library",
                             "path": [nodes["junction"], nodes["library"]],
                             "name": "测试图书馆道路", "source": source})
+
+        connections.extend(
+            {"from_node": "junction", "to_node": node, "path": [nodes["junction"], nodes[node]],
+             "name": "测试支路", "source": source}
+            for node in ("teaching", "lab", "museum", "sports")
+        )
 
         def feature(kind, geometry, **properties):
             return {"type": "Feature", "properties": {"kind": kind, **properties}, "geometry": geometry}

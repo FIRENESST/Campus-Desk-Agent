@@ -15,6 +15,7 @@ from .continuity import CONVERSATION_CONTINUITY, MAX_RESOLVED_QUERY_CHARS
 from .gym_booking import ground_gym_updates, relative_date_reply
 from .library_catalog import loan_duration_reply, loan_duration_update
 from .routing_feedback import RoutingFeedback
+from .subskills.campus_street_view import campus_walk_request
 from .subskills.campus_timetable import CAMPUS_TIMETABLE, CampusTimetableInput
 
 
@@ -36,6 +37,7 @@ RUMOR_ROUTE_RULES = (
     '输出 {"verify_change":true}，委派谣言判别（rumor_assessment）。'
     "例如突发停课、临时闭馆、全校停水停电、校门临时管制、考试统一改期，"
     "以及询问某条公告是否属实、范围是否夸大或是否已被更正。"
+    "用户追问某个话题已有的澄清或核实结果时也交给谣言判别，例如「校园网收费的官方澄清说了什么」。"
     "短句补充日期、校区或对象时，若仍围绕前文待核消息，保留该路由和完整主张。"
     '只问怎样辨认转发通知、有哪些官方核对渠道或怎么自己找到可靠出处时，输出 {"verification_guidance":true}，由主助手解释步骤。'
     "把停课或闭馆当作核验方法的例子时，按方法咨询处理。若还要求判断该消息，安排谣言判别。"
@@ -53,8 +55,8 @@ CAMPUS_PLAN_RULES = (
     '查询日常开放时间、校方规章制度和预约规定原文，或未接入的校务流程时，输出 {"policy_lookup":true}，'
     "委派校园介绍（campus_introduction）检索校园资料。"
     "问校内怎么走、两个校园地标之间的步行路线、询问校门到建筑的走法时，委派校园介绍（campus_introduction）。"
-    "起点或终点不清楚时，结合会话历史澄清。"
-    '资料查询或学校概况适合由主助手直接处理时，输出 {"direct":true}，由主助手按需查资料。'
+    "起点或终点有多个候选时，由校园介绍用地图查出候选，再请用户选择。"
+    '主助手能依据已知资料或 search_rag 独立完成的查询，可输出 {"direct":true}。校内步行路线需要地图技能。'
     "需要读取公开网页、查询实时校务数据、查询校园路线和街景，或核实校园传闻时，"
     '输出 {"targets":["角色 ID"]}，只选择职责和技能能协助完成本轮的最少角色。'
     "查询近期校园公告、加分活动或学校公众号动态时，优先委派清单中具备相应检索技能的角色。"
@@ -78,6 +80,9 @@ TIMETABLE_PLAN_RULES = (
     "相对日期以 campus_today 为准，默认今天；未来一周和其他日期范围须写明起止日期。"
     "问校园活动做什么、有哪些环节、简介、地点或时间时，用 activity 查询同一活动，可按名称、编号或简介关键词填写 target。"
     '例如「校友交流会是做什么的」输出 {"timetable_query":{"service":"activity","target":"校友交流会"}}。'
+    '询问如何走到活动、讲座、集合处，先查活动，再按实际地点导航，一项 timetable_query 即可完成。'
+    '例如「从南门怎么去参加校友交流会」输出 {"timetable_query":{"service":"activity","target":"校友交流会","walk_from":"南门"}}。'
+    '追问「怎么过去」时结合上文选择活动。只说活动未给起点时写 walk_from=""，只问地点时省略 walk_from。'
     "按内容找活动时，多个关键词用空格分隔，例如「录音 降噪」，无需把整句问话放进 target。"
     "用户未限定日期时按名称或关键词查活动可省略日期；问所有已登记活动且没有时间限制时填 all_dates=true。"
     "问今天或接下来一段时间有哪些活动时填写对应日期范围。"
@@ -140,6 +145,7 @@ COMPOUND_SCOPE_RULES = (
     "独立的地点、日期、人群、传闻、办理或需要的交付结果应分别处理。"
     "用户只说核实一段转发时，若材料包含可以分别核实的多项主张，也按复合问题处理。"
     "请求同一件事的条件、例子、同一公告的搜索和阅读、单项预约的起止时间都跟随该事项。"
+    "从一个地标到另一个地标的步行路线是一项地图查询，起点和终点一起交给校园介绍。"
     "为了回答同一问题而找原文、官方说明或出处，视为一项。"
     "用户只补充前文某一项时，只接续那一项。遇到即时安全问题仍优先走安全回应。"
 )
@@ -165,7 +171,8 @@ _REPORTED_CHANGE = re.compile(
     r"|(?:全校|整个校区)(?:[^。！？；，]{0,8})(?:停课|停水|停电|断网)"
 )
 _REPORTED_CLAIM = re.compile(r"听说|网传|传闻|据说|有人说")
-_CAMPUS_CLAIM = re.compile(r"停课|调课|改期|要关闭|关闭了|闭馆|封闭|停水|停电|断网|取消了|暂停|搬迁|调整|更改|变了")
+_CAMPUS_CLAIM = re.compile(r"停课|调课|改期|要关闭|关闭了|闭馆|封闭|停水|停电|断网|取消了|暂停|搬迁|调整|更改|变了"
+                           r"|校园(?:无线)?网[^。！？；，?]{0,10}(?:收费|计费|涨价)")
 _POLICY_QUERY = re.compile(r"开放(?:时间|时段)|开馆时间|预约(?:流程|规则|规定)|借用(?:流程|规则|规定)|规章制度|管理规定")
 _EXPLICIT_ACTION = re.compile(
     r"(?:帮我|替我|给我|我要|我想)(?:要|去|现在|立即|直接|今天|明天|临时|先|办理|\s){0,4}"
@@ -173,6 +180,8 @@ _EXPLICIT_ACTION = re.compile(
 )
 _VERIFY_QUESTION = re.compile(r"真假|真(?:的)?吗|属实|求证|核实|是否|是不是|确认一下")
 _VERIFY_CAMPUS_MESSAGE = re.compile(r"^请帮我核实这条校园消息是否属实[：:]\s*\S")
+_CLARIFICATION_CONTENT = re.compile(r"(?:官方|校方)(?:的)?(?:澄清|辟谣)(?:公告|通知)?(?:说了什么|怎么说|是什么|的?内容)"
+                                    r"|《[^》]{1,240}》具体澄清了什么")
 _NOTICE = re.compile(r"通知|消息|通告|公告|传闻|转发|出处|来源|原文")
 _CHECK_SOURCE = re.compile(r"核实|核对|辨别|验证|查证|确认|查找")
 _CHECK_METHOD = re.compile(
@@ -239,7 +248,7 @@ def priority_campus_role(query: str) -> AgentId | None:
     campus_change = _REPORTED_CHANGE.search(query) or (
         _CAMPUS_CLAIM.search(query) and (_REPORTED_CLAIM.search(query) or verify)
     )
-    if _VERIFY_CAMPUS_MESSAGE.search(query.strip()) or (
+    if _VERIFY_CAMPUS_MESSAGE.search(query.strip()) or (campus and _CLARIFICATION_CONTENT.search(query)) or (
         (campus or _CAMPUS_CHANGE_SCOPE.search(query)) and campus_change
         and (not action or verify) and not _BOOKING_STATUS.search(query)
     ):
@@ -253,6 +262,12 @@ def priority_campus_role(query: str) -> AgentId | None:
 
 def _single_role(role: AgentId) -> RoutePlan:
     return RoutePlan((WorkStep(role.value, role),))
+
+
+def _named_walk_plan(query, catalog, history=()) -> RoutePlan | None:
+    if any(profile.id == AgentId.CAMPUS_INTRODUCTION for profile in catalog) and campus_walk_request(query, history):
+        return replace(_single_role(AgentId.CAMPUS_INTRODUCTION), decision_source="campus_map_endpoints")
+    return None
 
 
 def _read_decision(reply: Message, *, max_chars: int = 4_096) -> dict:
@@ -310,6 +325,8 @@ class LLMRouter:
     async def route(self, request: ClusterRequest, catalog: tuple[AgentProfile, ...]) -> RoutePlan:
         if request.targets and not self.allow_direct:
             return await ExplicitRouter().route(request, catalog)
+        if self.allow_direct and (walk := _named_walk_plan(request.query, catalog, request.history)):
+            return walk
         can_guide_services = self.allow_action_plans and self.capabilities is not None
         draft = self.action_draft
         page_turn = {"下一页": 1, "上一页": -1}.get(request.query.strip().rstrip("。！!"))
@@ -354,7 +371,7 @@ class LLMRouter:
                 decision = {"campus": True}
             if (0 < len(resolved) <= MAX_RESOLVED_QUERY_CHARS and any(item["role"] == "user" for item in payload["history"])
                     and any(decision == {kind: True} and decision[kind] is True
-                            for kind in ("campus", "verify_change", "policy_lookup", "wechat_lookup", "official_lookup"))):
+                            for kind in ("campus", "verify_change", "policy_lookup", "wechat_lookup", "official_lookup", "walking_lookup"))):
                 resolved_query = resolved
             if decision == {"verification_guidance": True} and not priority_available:
                 return RoutePlan(direct=True, general=not campus_only)
@@ -383,7 +400,7 @@ class LLMRouter:
             if roles:
                 plan = RoutePlan(steps=tuple(WorkStep(role.value, role) for role in roles))
             else:
-                plan = RoutePlan(direct=True)
+                plan = RoutePlan(direct=True, decision_source="follow_up_without_role")
         if (resolved_query is not None and not plan.parts and plan.campus_action is None
                 and not plan.general and plan.clarification is None):
             return replace(plan, resolved_query=resolved_query)
@@ -420,6 +437,8 @@ class LLMRouter:
                 f"{RUMOR_ROUTE_RULES}"
                 f"{OFFICIAL_SOURCE_ROUTE_RULES}"
                 f"{policy_scope}"
+                '询问校内地标间的走法、步行距离，或接着上轮问路选择出发点时，输出 {"walking_lookup":true}。'
+                '目的地是前文提到的活动或用户问如何去参加活动时，输出 {"campus":true}，先按活动场次对应的地点做导航。'
                 '查具体日期的教室空闲、场馆余量、活动时段、授课、个人日程或图书到期时，输出 {"campus":true}。'
                 '询问校园活动简介、做什么、有哪些环节，或按主题找校园活动时，输出 {"campus":true}。'
                 '用户接着 recent_gym_slots 选择桌号或时段并发起预约时，输出 {"campus":true}。'
@@ -463,7 +482,7 @@ class LLMRouter:
         try:
             return await self._plan(request, catalog, {**payload, "compound": True}, campus_only=False)
         except InvalidRoutePlan:
-            return RoutePlan(direct=True)
+            return RoutePlan(direct=True, decision_source="invalid_compound_plan")
 
     async def _plan(
         self, request: ClusterRequest, catalog: tuple[AgentProfile, ...], payload: dict, *, campus_only: bool,
@@ -563,7 +582,7 @@ class LLMRouter:
         if self.allow_direct and set(decision) == {"parts"}:
             if parts := _question_parts(
                 decision["parts"],
-                lambda route: self._parse_plan(
+                lambda route, part_query: _named_walk_plan(part_query, catalog) or self._parse_plan(
                     route, catalog, allowed, service_actions, available_actions, timetable_available,
                     query=request.query, today=today, campus_only=False,
                 ),
@@ -571,7 +590,7 @@ class LLMRouter:
                 return RoutePlan(parts=parts)
         if payload.get("compound"):
             # An incomplete plan must not override the rest of a compound turn with one action.
-            return RoutePlan(direct=True)
+            return RoutePlan(direct=True, decision_source="incomplete_compound_plan")
         plan = self._parse_plan(
             decision, catalog, allowed, service_actions, available_actions, timetable_available,
             query=request.query, today=today, campus_only=campus_only, resolved_query=payload.get("resolved_query"),
@@ -580,7 +599,7 @@ class LLMRouter:
         if plan is not None:
             return plan
         if self.allow_direct:
-            return RoutePlan(direct=True)
+            return RoutePlan(direct=True, decision_source="unrecognized_plan")
         return await ExplicitRouter().route(request, catalog)
 
     def _parse_plan(
@@ -597,7 +616,7 @@ class LLMRouter:
             if not campus_only and set(decision) == {"general"} and decision["general"] is True:
                 return RoutePlan(direct=True, general=True)
             if set(decision) == {"direct"} and decision["direct"] is True:
-                return RoutePlan(direct=True)
+                return RoutePlan(direct=True, decision_source="model_direct")
             if self.allow_action_plans and timetable_available and set(decision) == {"continue_timetable"}:
                 try:
                     lookup = CampusTimetableInput.continue_lookup(self.read_context.get("lookups", ()), decision["continue_timetable"])
@@ -721,7 +740,7 @@ def _question_parts(raw, parse_plan) -> tuple[QuestionPart, ...]:
                 or not isinstance(depends, list) or any(type(part) is not int or not 1 <= part < index for part in depends)
                 or len(set(depends)) != len(depends)):
             return ()
-        plan = parse_plan(route) or RoutePlan(direct=True)
+        plan = parse_plan(route, query) or RoutePlan(direct=True, decision_source="unrecognized_part")
         if plan.support:
             return ()
         parts.append(QuestionPart(query.strip(), plan, tuple(depends)))
@@ -733,7 +752,8 @@ def _question_parts(raw, parse_plan) -> tuple[QuestionPart, ...]:
 
 def _specialized_decision(decision: dict, catalog: tuple[AgentProfile, ...]) -> RoutePlan | None:
     for key, role in (("verify_change", AgentId.RUMOR_ASSESSMENT), ("policy_lookup", AgentId.CAMPUS_INTRODUCTION),
-                      ("wechat_lookup", AgentId.INFORMATION_SEARCH), ("official_lookup", AgentId.INFORMATION_SEARCH)):
+                      ("walking_lookup", AgentId.CAMPUS_INTRODUCTION), ("wechat_lookup", AgentId.INFORMATION_SEARCH),
+                      ("official_lookup", AgentId.INFORMATION_SEARCH)):
         if set(decision) == {key} and decision[key] is True and any(profile.id == role for profile in catalog):
             return _single_role(role)
     return None

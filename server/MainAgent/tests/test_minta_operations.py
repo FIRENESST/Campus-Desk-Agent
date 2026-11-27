@@ -125,6 +125,10 @@ def action_review(status, rule_id="campus.action_plan"):
 
 
 class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
+    def extra_app_arguments(self):
+        self.gateway = CampusFixture()
+        return {"minta_gateway": self.gateway}
+
     async def asyncSetUp(self):
         import os
         self.enterContext(patch.dict(os.environ, {"CLOUD_TERM_ID": "fixture-term",
@@ -370,7 +374,100 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         self.assertEqual(counts, {f"课程{n}": 2 for n in range(13)})
         self.assertIn("13 门不同课程，合计 26 次课", format_timetable(one))
 
+    async def test_activity_directions_follow_visibility_changes_and_persist_in_chat(self):
+        from navigation_fixture import navigation_fixture
+        self.enterContext(navigation_fixture())
+        headers, _ = await self.account()
+        _, conversation = await self.conversation(headers)
+        day = classroom_times()["starts_at"][:10]
+        self.gateway.activities = [
+            {"id": "editing", "name": "校园音视频剪辑交流", "description": "交流剪辑经验", "location": "教学楼", "place_id": "teaching",
+             "starts_at": f"{day}T13:00", "ends_at": f"{day}T15:00", "capacity": 12, "remaining": 5},
+            {"id": "alumni", "name": "校友交流会", "description": "交流行业经验", "location": "图书馆", "place_id": "library",
+             "starts_at": f"{day}T16:00", "ends_at": f"{day}T18:00", "capacity": 20, "remaining": 12},
+        ]
+        runner = CampusRunner.with_model(SimpleNamespace(), campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
+        worker = WorkerPool(self.store, runner, self.config)
+
+        async def ask(text, expected):
+            sent = await self.submit(headers, conversation, query=text)
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await worker.process(await self.store.claim())
+            run = (await self.client.get(f"/v1/runs/{sent.json()['id']}", headers=headers)).json()
+            self.assertEqual(run["result_status"], expected, run)
+            return run["messages"][-1]
+
+        heard = await ask("从南门去参加校园音视频剪辑交流怎么走？", "completed")
+        card, = heard["walking_routes"]
+        self.assertEqual((card["start"], card["destination"]), ("南门", "教学楼"))
+        self.assertGreater(len(card["path"]), 2)
+        self.assertIn(f'{card["distance_m"]} 米', heard["content"])
+        self.assertIn("1. 沿", heard["content"])
+        prompt = await ask("校友交流会怎么走？", "needs_input")
+        self.assertIn("你从哪里出发", prompt["content"])
+        self.assertIsNone(prompt["walking_routes"])
+        self.gateway.activities[1].update(location="实验楼", place_id="lab")
+        choice = await ask("校门", "needs_input")
+        self.assertIn("南门", choice["content"])
+        moved = await ask("我在北门", "completed")
+        self.assertEqual(moved["walking_routes"][0]["destination"], "实验楼")
+        self.assertIn("从北门到实验楼", moved["content"])
+        same = await ask("从实验楼出发", "completed")
+        self.assertEqual(same["walking_routes"][0]["distance_m"], 0)
+        self.assertEqual(len(same["walking_routes"][0]["path"]), 1)
+        page = (await self.client.get(f"/v1/conversations/{conversation['id']}/messages", headers=headers)).json()
+        self.assertEqual(next(m["walking_routes"] for m in page["items"] if m["id"] == heard["id"]), [card])
+        self.assertTrue(all(m["walking_routes"] is None for m in page["items"] if m["role"] == "user"))
+        many = await ask("从南门去交流活动怎么走？", "needs_input")
+        self.assertIn("哪一场", many["content"])
+        second = await ask("2", "completed")
+        self.assertIn("从南门到实验楼", second["content"])
+        self.gateway.activities.clear()
+        gone = await ask("从西门出发", "needs_input")
+        self.assertIsNone(gone["walking_routes"])
+        self.assertFalse(self.gateway.writes)
+
+    async def test_retry_uses_the_origin_reply_from_an_older_activity_conversation(self):
+        from navigation_fixture import navigation_fixture
+        self.enterContext(navigation_fixture())
+        headers, _ = await self.account()
+        _, conversation = await self.conversation(headers)
+        prompt = ("去 48教301 这件事，只差一个信息：你现在从哪儿出发？\n\n"
+                  "比较常见的几个起点是南门、北门、宿舍区或图书馆。")
+
+        async def old_run(context):
+            if context.query == "我在西门":
+                return RunOutput("关于从西门到48教301的步行路线，我暂时无法确认。", "insufficient_evidence")
+            return RunOutput(prompt, "completed")
+
+        old_worker = WorkerPool(self.store, SimpleNamespace(run=old_run), self.config)
+        for query in ("我应该怎么去这个活动的地方", "我在西门"):
+            sent = await self.submit(headers, conversation, query=query)
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await old_worker.process(await self.store.claim())
+        old_id = sent.json()["id"]
+        run_path = f"/v1/runs/{old_id}"
+        retry = await self.client.post(run_path + "/retry", json={"attempt": 1},
+                                       headers={**headers, "Idempotency-Key": str(uuid4())})
+        self.assertEqual(retry.status_code, 202, retry.text)
+        runner = CampusRunner.with_model(SimpleNamespace(), campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
+        await WorkerPool(self.store, runner, self.config).process(await self.store.claim())
+        run = (await self.client.get(run_path, headers=headers)).json()
+        self.assertEqual(run["result_status"], "completed", run)
+        answer = run["messages"][-1]
+        card, = answer["walking_routes"]
+        self.assertEqual((card["start"], card["destination"], card["distance_m"]), ("西门", "教学楼", card["distance_m"]))
+        self.assertGreater(len(card["path"]), 2)
+        self.assertGreater(card["distance_m"], 0)
+        self.assertIn(f'从西门到教学楼，步行约 {card["distance_m"]} 米', answer["content"])
+        self.assertIn("301 室", answer["content"])
+        self.assertIn("1. 沿", answer["content"])
+        self.assertIn("campus_introduction", [step["agent_id"] for step in run["steps"]])
+        self.assertFalse(self.gateway.writes)
+
     async def test_campus_activity_introductions_are_searchable_and_used_in_chat(self):
+        from navigation_fixture import navigation_fixture
+        self.enterContext(navigation_fixture())
         headers, _ = await self.account()
         _, conversation = await self.conversation(headers)
         day = classroom_times()["starts_at"][:10]
@@ -378,7 +475,7 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
         description = "学习底片冲洗，现场体验暗房冲印。"
         updated = "带上自己的底片，现场体验暗房冲印并交流照片。"
         self.gateway.activities = [
-            {"id": "photo-session", "name": "摄影分享会", "description": description, "location": "影像工作室",
+            {"id": "photo-session", "name": "摄影分享会", "description": description, "location": "教学展馆", "place_id": "museum",
              "starts_at": f"{day}T16:00", "ends_at": f"{day}T17:30", "capacity": 10, "remaining": 8},
             {"id": "film-screening", "name": "校园短片放映", "description": "放映之后会介绍摄影分享会。",
              "location": "放映厅", "starts_at": f"{other_day}T16:00", "ends_at": f"{other_day}T18:00",
@@ -412,6 +509,8 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                 return Message("assistant", '{"campus":true}')
             self.assertIn("活动简介", system)
             payload = json.loads(messages[-1].content)
+            if "往哪边" in payload["query"]:
+                return Message("assistant", '{"timetable_query":{"service":"activity","target":"摄影分享会","walk_from":"图书馆"}}')
             if payload["query"] == "这个活动是做什么的？":
                 self.assertTrue(any("摄影分享会" in item["content"] for item in payload["history"]))
             return Message("assistant", '{"timetable_query":{"service":"activity","target":"摄影分享会"}}')
@@ -423,13 +522,13 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                                          campus_chat=CampusChat(self.app.state.campus_ops, self.app.state.auth))
         worker = WorkerPool(self.store, runner, self.config)
 
-        async def ask(query):
+        async def ask(query, result_status="completed"):
             sent = await self.submit(headers, conversation, query=query)
             self.assertEqual(sent.status_code, 202, sent.text)
             await worker.process(await self.store.claim())
             reply = await self.client.get(f"/v1/runs/{sent.json()['id']}", headers=headers)
             run = reply.json()
-            self.assertEqual(run["result_status"], "completed", run)
+            self.assertEqual(run["result_status"], result_status, run)
             return run["messages"][-1]["content"]
 
         with patch("main_agent.cloud.runner.load_subagent_capabilities", local_capabilities):
@@ -440,6 +539,17 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
             self.assertIn("活动简介", followup)
             self.assertIn(updated, followup)
             self.assertNotIn(description, followup)
+            origin_question = await ask("我应该怎么去这个活动的地方", "needs_input")
+            self.assertIn("摄影分享会", origin_question)
+            self.assertIn("你从哪里出发", origin_question)
+            self.assertIn("从西门到教学展馆", await ask("我在西门"))
+            directions = await ask("那我从南门怎么过去？")
+            self.assertIn("从南门到教学展馆", directions)
+            semantic = await ask("我现在在图书馆，参加摄影分享会该往哪边？")
+            self.assertIn("从图书馆到教学展馆", semantic)
+            named = await ask("从西门到教学展馆怎么走？")
+            self.assertIn("摄影分享会", named)
+            self.assertIn("从西门到教学展馆", named)
         self.assertFalse(self.gateway.writes)
 
         template = self.gateway.activities[0]
@@ -849,7 +959,7 @@ class CampusOperationsTests(test_cloud.CloudPostgresTestCase):
                  "starts_at": "2026-11-15T16:30", "ends_at": "2026-11-15T18:00",
                  "location": "活动中心", "capacity": 5, "remaining": 5}
         lesson = {"course_id": "C101", "course_name": "高等数学", "day": "周一", "start_period": 1,
-                  "end_period": 2, "classroom": "博学楼 A101", "weeks": [1, 3, 3]}
+                  "end_period": 2, "classroom": "教学楼 A101", "weeks": [1, 3, 3]}
         periods = [{"period": 1, "start_time": "08:00", "end_time": "08:45"},
                    {"period": 2, "start_time": "08:55", "end_time": "09:40"}]
         original_tool, original_request = self.gateway.tool, self.gateway.request

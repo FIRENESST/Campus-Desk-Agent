@@ -198,12 +198,19 @@ def recent_read_context(history):
     return {"lookups": lookups[:12], "displayed": [t for t in shown if t["lookup"] <= 12], "roles": roles}
 
 
-def recent_displayed_tables(history, service):
+def recent_displayed_tables(history, service, *, include_specialist=False):
     item = _last_timetable_message(history)
-    if tables := item.get("displayed_timetables"):
-        return [table for table in tables if table.get("service") == service and isinstance(table.get("rows"), list)]
+    tables = [table for table in item.get("displayed_timetables") or ()
+              if table.get("service") == service and isinstance(table.get("rows"), list)]
+    if tables:
+        return tables
     if service == "gym" and item.get("gym_timetables"):
         return [{"rows": rows} for rows in item["gym_timetables"]]
+    if include_specialist:
+        # A single result named in the reply can support a referential question. Tool row order is private.
+        return [table for table in _specialist_tables(item) if table.get("service") == service and
+                len(table["rows"]) == 1 and isinstance(table["rows"][0], dict) and
+                table["rows"][0].get("name") and table["rows"][0]["name"] in item["content"]]
     return ()
 
 

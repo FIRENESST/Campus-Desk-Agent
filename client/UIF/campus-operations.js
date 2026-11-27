@@ -127,10 +127,15 @@ function form(fields, values, label, submit) {
     if (config.choices) {
       const select = node('select');
       select.name = name;
-      select.multiple = true;
-      select.size = 5;
+      select.multiple = config.multiple ?? true;
+      if (select.multiple) select.size = 5;
+      else {
+        select.required = true;
+        select.append(new Option('选择活动地点', ''));
+      }
       for (const [value, text] of Object.entries(config.choices)) {
-        select.append(new Option(text, value, Boolean(values[name]?.includes(value)), Boolean(values[name]?.includes(value))));
+        const selected = select.multiple ? Boolean(values[name]?.includes(value)) : values[name] === value;
+        select.append(new Option(text, value, selected, selected));
       }
       field.append(select);
       editor.append(field);
@@ -158,7 +163,7 @@ function form(fields, values, label, submit) {
     const submitted = new FormData(editor);
     const data = Object.fromEntries(submitted);
     for (const [name, , type, , config = {}] of fields) {
-      data[name] = config.choices ? submitted.getAll(name) : type === 'number' ? Number(data[name]) : data[name].trim();
+      data[name] = config.choices && config.multiple !== false ? submitted.getAll(name) : type === 'number' ? Number(data[name]) : data[name].trim();
     }
     void submit(data, send);
   });
@@ -997,7 +1002,10 @@ function clubEditor(ui, fields, initial, data, label, grades) {
     const start = toLocal(initial.starts_at);
     const end = toLocal(initial.ends_at);
     const draft = { ...initial, starts_at: start, ends_at: end };
-    const editor = form(fields, draft, label, (values, control) => {
+    const choices = Object.fromEntries((ui.activityPlaces || []).map(p => [p.name, p.name]));
+    const controls = fields.map(field => field[0] === 'location' && Object.keys(choices).length
+      ? ['location', '校园地点', 'select', 0, { choices, multiple: false }] : field);
+    const editor = form(controls, draft, label, (values, control) => {
       if (values.ends_at <= values.starts_at) {
         const input = editor.elements.ends_at;
         input.setCustomValidity('结束时间须晚于开始时间。');
@@ -1116,10 +1124,13 @@ export const operationPanels = [
       const [clubs, operations] = await Promise.all([
         serviceDirectory(request(clubPath, { signal })), request(`${operationPath}?service=club`, { signal }),
       ]);
+      const places = clubs.places?.length || clubs.restricted ? clubs.places : (
+        await request('/v1/campus-view', { signal }).catch(() => null))?.walking_places;
       return { clubs: list(clubs), records: list(operations), grades: clubs.grades, restricted: clubs.restricted,
-        archiveSummary: clubs.archive_summary };
+        archiveSummary: clubs.archive_summary, places };
     },
-    render({ clubs, records, grades, restricted, archiveSummary }, ui) {
+    render({ clubs, records, grades, restricted, archiveSummary, places }, ui) {
+      ui = { ...ui, activityPlaces: places };
       const content = document.createDocumentFragment();
       const personal = openOperations(records);
       const editor = clubEditor(ui, clubFields, {}, { action: 'register' }, '提交登记', grades);

@@ -188,8 +188,14 @@ class CampusTimetable:
         target = name_key(query.target)
         terms = search_terms(query.target)
         exact = [activity for activity in items if target and target in (name_key(activity["name"]), name_key(activity["id"]))]
-        candidates = exact or [activity for activity in items
-                               if matches_search(terms, activity["name"], activity["id"], activity["location"], activity["description"])]
+        if query.walk_from is not None:
+            named = [activity for activity in items if name_key(activity["name"]) in target]
+            candidates = exact or named or [a for a in items if matches_search(terms, a["name"], a["id"])]
+            if not candidates and target.endswith("活动") and target != "活动":
+                candidates = [a for a in items if target[:-2] in name_key(a["name"])]
+        else:
+            candidates = exact or [activity for activity in items
+                                   if matches_search(terms, activity["name"], activity["id"], activity["location"], activity["description"])]
         rows = []
         for activity in candidates:
             if (activity["remaining"] < max(int(query.available_only), query.min_remaining)
@@ -199,6 +205,7 @@ class CampusTimetable:
             if query.search_all_activities or _overlaps(start, end, windows):
                 status = "ended" if end <= now else "ongoing" if start <= now else "scheduled"
                 rows.append(_row("activity", activity, start, end, status, location=activity["location"],
+                                 **({"place_id": activity["place_id"]} if activity.get("place_id") else {}),
                                  remaining=activity["remaining"], capacity=activity["capacity"], description=activity["description"]))
         return rows, {"matched_resources": len(candidates), "verified": True}
 

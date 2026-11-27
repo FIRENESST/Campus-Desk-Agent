@@ -2,7 +2,7 @@
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Protocol
 
@@ -129,6 +129,7 @@ class RoutePlan:
     campus_threat: bool = False
     timetable_query: "CampusTimetableInput | None" = None
     parts: tuple[QuestionPart, ...] = ()
+    decision_source: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

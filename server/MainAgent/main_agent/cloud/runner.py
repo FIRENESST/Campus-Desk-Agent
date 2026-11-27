@@ -5,6 +5,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from time import time
 from typing import Protocol
@@ -19,7 +20,7 @@ from ..campus_cluster.agents.rumor_assessment import (
     PROFILE as RUMOR_ASSESSMENT_PROFILE, RUMOR_VERDICT_RULE, RumorVerdictCheck, parse_rumor_verdict,
 )
 from ..campus_cluster.agents.campus_services import PROFILE as CAMPUS_SERVICES_PROFILE
-from ..campus_cluster.subskills.campus_timetable import CAMPUS_TIMETABLE
+from ..campus_cluster.subskills.campus_timetable import ACTIVITY_SERVICES, CAMPUS_TIMETABLE
 from ..campus_cluster.capabilities import default_skill_registries, describe_capabilities, scope_actions
 from ..campus_cluster.coordinator import StepActivity
 from ..campus_cluster.contracts import aggregate_status
@@ -30,12 +31,14 @@ from ..campus_cluster.routing import (
     asks_how_to_verify_notice, priority_campus_role, reports_campus_threat,
 )
 from ..campus_cluster.subskills.campus_digest import CAMPUS_DIGEST
+from ..campus_cluster.subskills.campus_street_view import CAMPUS_STREET_VIEW, campus_place_id, campus_walk_request
+from ..campus_cluster.subskills.walking_routes import walk_reply
 from ..campus_cluster.subskills.domain_page import READ_DOMAIN_PAGE
 from ..campus_cluster.subskills.minta_campus import (
     CLASSROOM_CONFIRMATION, CLASSROOM_PENDING, campus_intent, explicit_book_loan,
     redact_classroom_contact,
 )
-from ..campus_cluster.subskills.rumor_assessment import CAMPUS_RUMOR
+from ..campus_cluster.subskills.rumor_assessment import CAMPUS_RUMOR, official_case_notices
 from ..campus_cluster.subskills.search_rag import SEARCH_RAG
 from ..campus_cluster.subskills.wechat_articles import WECHAT_ARTICLES
 from ..core import AgentError, LLMClient, Message
@@ -56,7 +59,12 @@ from .classroom_dialog import (
 )
 from .persona import MAIN_AGENT_PERSONA
 from .campus_timetable import format_timetable
+from .activity_navigation import (
+    WALK, activity_walk_turn, campus_route_reply, grounded_origin, legacy_activity_walk, route_selection,
+)
 
+
+PLUGIN_COMMAND = re.compile(r"^/(插件|试用插件)「([^「」\r\n]{1,60})」(?:\s*(.*))?$", re.DOTALL)
 
 CAMPUS_EVIDENCE_RULE = Rule(
     "campus.evidence",
@@ -156,6 +164,7 @@ CHANGE_REVIEW_INSTRUCTIONS = (
     "本轮已委派谣言判别。依据核验结论和可追溯的最新证据回答。"
     "只给出能对齐日期、校区和适用人群的事实及官方来源链接。"
     "历史规定只用于解释原有安排，候选分类和复核优先级仅供内部使用。"
+    "有 official_notices 时写出公告已经明确的事实、发布日期和原文链接。若用户询问另一次变动，分别说明通知的适用范围和新消息的核实进展。"
     "证据缺失或不一致时，复述待核主张及用户已补充的范围，再明确尚未证实的环节。"
     "只问能够推进核验的关键线索，或给出一个与这条消息相关的下一步。"
 )
@@ -185,6 +194,20 @@ INTERNAL_SEARCH_REPORT = re.compile(
     re.IGNORECASE,
 )
 _RAG_HANDOFF_MAX_CHARS = 16_000
+
+
+def _rumor_notices(evidence):
+    if (evidence.source != CAMPUS_RUMOR.name or evidence.kind != "tool" or evidence.status != "success"
+            or evidence.expires_at is not None and evidence.expires_at <= time()):
+        return []
+    receipt = structured_receipt(evidence.content)
+    return official_case_notices(receipt) if isinstance(receipt, dict) and receipt.get("state") == "assessed" else []
+
+
+def _notice_reply(notice):
+    quote = "\n".join("> " + line for line in notice["quote"].splitlines())
+    return (f'{notice["published"]} 发布的《{notice["title"]}》写道：\n\n{quote}\n\n'
+            f'[查看官方原文](<{notice["url"]}>)', Status.PARTIAL.value)
 
 
 def _rag_receipt(evidence: Evidence, now: float) -> dict | None:
@@ -289,12 +312,13 @@ class CampusRunner:
 
     def __init__(
         self, cluster_factory=None, *, routing_feedback: RoutingFeedback | None = None,
-        answerer: ReliableAgent | None = None, campus_chat=None,
+        answerer: ReliableAgent | None = None, campus_chat=None, workshop=None,
     ):
         self.cluster_factory = cluster_factory or (lambda context: build_campus_cluster())
         self.routing_feedback = routing_feedback
         self.answerer = answerer
         self.campus_chat = campus_chat
+        self.workshop = workshop
         self.action_reviewer = (LLMReviewer(answerer.llm)
                                 if answerer is not None and campus_chat is not None else None)
 
@@ -304,7 +328,7 @@ class CampusRunner:
         skills_factory: Callable[[ExecutionContext], SkillRegistry] | None = None,
         router_factory: Callable[[ExecutionContext], Router] | None = None,
         routing_feedback: RoutingFeedback | None = None,
-        campus_chat=None,
+        campus_chat=None, workshop=None,
     ) -> "CampusRunner":
         default_registries = default_skill_registries()
 
@@ -369,6 +393,7 @@ class CampusRunner:
             )
             cluster = build_campus_cluster(backends=backends, router=routing)
             cluster.registry.get(AgentId.CAMPUS_SERVICES).skill_registry = registries[AgentId.CAMPUS_SERVICES]
+            cluster.registry.get(AgentId.CAMPUS_INTRODUCTION).skill_registry = registries[AgentId.CAMPUS_INTRODUCTION]
             return cluster
 
         answerer = ReliableAgent(
@@ -378,7 +403,8 @@ class CampusRunner:
             finalize_on_tool_limit=True,
             final_repair_instruction=CAMPUS_FINAL_REPAIR,
         )
-        return cls(cluster_factory, routing_feedback=routing_feedback, answerer=answerer, campus_chat=campus_chat)
+        return cls(cluster_factory, routing_feedback=routing_feedback, answerer=answerer,
+                   campus_chat=campus_chat, workshop=workshop)
 
     async def run(self, context):
         if self.campus_chat is not None and context.previous_campus_effect:
@@ -386,6 +412,8 @@ class CampusRunner:
         history, classroom_pending = [], False
         for item in context.history:
             content = item["content"]
+            if self.workshop is not None and item["role"] == "user" and (past := PLUGIN_COMMAND.fullmatch(content.strip())):
+                content = (past[3] or "").strip() or content
             if self.campus_chat and item["role"] == "user":
                 content = redact_classroom_contact(content, pending=classroom_pending)
                 if item.get("campus_action_turn") or item.get("classroom_pending") or item.get("pending_campus_action"):
@@ -397,6 +425,9 @@ class CampusRunner:
             targets=tuple(AgentId(target) for target in context.targets),
             history=tuple(history),
         )
+        plugin_command = PLUGIN_COMMAND.fullmatch(request.query.strip()) if self.workshop is not None else None
+        if plugin_command and (plugin_command[3] or "").strip():
+            request = replace(request, query=plugin_command[3].strip())
         if reports_campus_threat(request.query):
             content, status = CAMPUS_THREAT_FALLBACK, Status.COMPLETED.value
             if self.answerer is not None:
@@ -412,8 +443,41 @@ class CampusRunner:
             output.validate()
             return output
 
+        if plugin_command:
+            output = await self.workshop.invoke(context, plugin_command, request.history, self.cluster_factory)
+            output.validate()
+            return output
+
+        named_walk = campus_walk_request(request.query, request.history) if self.campus_chat else None
+        if self.campus_chat and (not request.targets or request.targets in (
+            (AgentId.CAMPUS_SERVICES,), (AgentId.CAMPUS_INTRODUCTION,),
+        )):
+            endpoints, activity_history = named_walk, context.history
+            legacy = legacy_activity_walk(request.query, context.history) if endpoints is None else None
+            if legacy:
+                endpoints, activity_history = legacy
+            if navigation := activity_walk_turn(request.query, activity_history, endpoints):
+                last = context.history[-1] if context.history else {}
+                refine = self.answerer is not None and bool(navigation.target) and endpoints is None and not last.get("activity_navigation")
+                output = await self._run_timetable(context, self.cluster_factory(context), navigation, refine_on_miss=refine,
+                                                   named_destination=named_walk["destination"] if named_walk else None)
+                if output is not None:
+                    return output
+            if legacy:
+                feedback = self.routing_feedback
+                epoch = await feedback.recording_epoch() if feedback is not None else None
+                content, status, card, step = await self._read_walk(context, self.cluster_factory(context), endpoints,
+                                                                    step_id="campus-walk")
+                if epoch is not None:
+                    await feedback.record(epoch, request.query, (AgentId.CAMPUS_INTRODUCTION,), explicit=bool(request.targets))
+                artifacts = ({"kind": "walking_route", "payload": card},) if card else ()
+                output = RunOutput(content, status, (step,), artifacts)
+                output.validate()
+                return output
+
         if self.campus_chat is not None and (
-            self.answerer is None or (priority_campus_role(request.query) is None and not asks_how_to_verify_notice(request.query))
+            self.answerer is None or (priority_campus_role(request.query) is None and not asks_how_to_verify_notice(request.query)
+                                      and not named_walk)
         ):
             command = unicodedata.normalize("NFKC", context.query).strip().rstrip("。!").strip()
             model = self.answerer.llm if self.answerer is not None else None
@@ -532,8 +596,11 @@ class CampusRunner:
         finally:
             if epoch is not None and (calls or (result is not None and result.plan.campus_action is None
                                                and not result.plan.support)):
-                answered_direct = result is not None and (
-                    result.plan.general or (bool(result.plan.parts) and all(part.plan.general for part in result.plan.parts))
+                plans = ()
+                if result is not None:
+                    plans = tuple(part.plan for part in result.plan.parts) or (result.plan,)
+                answered_direct = bool(plans) and all(
+                    plan.general or plan.decision_source == "model_direct" for plan in plans
                 )
                 await feedback.record(epoch, request.query, tuple(dict.fromkeys(calls)), explicit=bool(request.targets),
                                       answered_direct=answered_direct)
@@ -541,7 +608,9 @@ class CampusRunner:
 
     async def _finish_plan(self, context, request, cluster, result, *, general_reply=None, timetable_step="campus-timetable"):
         if timetable := result.plan.timetable_query:
-            return await self._run_timetable(context, cluster, timetable, step_id=timetable_step)
+            if timetable.service in ACTIVITY_SERVICES and timetable.walk_from is None and WALK.search(request.query):
+                timetable = timetable.model_copy(update={"walk_from": ""})
+            return await self._run_timetable(context, cluster, timetable, step_id=timetable_step, question=request.query)
         if proposal := result.plan.campus_action:
             if self.campus_chat is None:
                 return RunOutput("校园服务尚未启用这项办理能力。", Status.NEEDS_CONFIGURATION.value)
@@ -573,6 +642,7 @@ class CampusRunner:
         profiles = {profile.id: profile.name for profile in cluster.registry.profiles}
         sections, references, steps, artifacts = [], list(request.evidence), [], []
         delegated_rag = []
+        walk_fallback = None
         for item in result.results:
             if self.answerer is None and item.reply.content:
                 sections.append(profiles[item.agent_id] + "\n" + item.reply.content)
@@ -587,7 +657,7 @@ class CampusRunner:
                     Evidence(f"specialist:{item.step_id}:{index}", evidence.content, evidence.source,
                              expires_at=evidence.expires_at)
                     for index, evidence in enumerate(item.reply.evidence, 1)
-                    if item.agent_id != AgentId.CAMPUS_INTRODUCTION or evidence.source != SEARCH_RAG.name
+                    if item.agent_id != AgentId.CAMPUS_INTRODUCTION or evidence.source not in {SEARCH_RAG.name, CAMPUS_STREET_VIEW.name}
                 )
             if item.agent_id == AgentId.RUMOR_ASSESSMENT and item.reply.rumor_verdict in {
                 RumorVerdict.SUPPORTED, RumorVerdict.REFUTED, RumorVerdict.MIXED,
@@ -597,27 +667,40 @@ class CampusRunner:
                     for index, value in enumerate(item.reply.evidence, 1)
                     if value.source in {CAMPUS_RUMOR.name, CAMPUS_DIGEST.name, WECHAT_ARTICLES.name} and value.status == "success"
                 )
+            elif item.agent_id == AgentId.RUMOR_ASSESSMENT:
+                snapshot = item.snapshot or item.reply.snapshot
+                for index, value in enumerate(snapshot.evidence if snapshot else item.reply.evidence, 1):
+                    if notices := _rumor_notices(value):
+                        content = json.dumps({"state": "assessed", "official_notices": notices}, ensure_ascii=False)
+                        references.append(replace(value, id=f"specialist:{item.step_id}:notice:{index}", content=content))
             if item.agent_id == AgentId.CAMPUS_INTRODUCTION:
                 snapshot = item.snapshot or item.reply.snapshot
-                recorded_evidence = snapshot.evidence if snapshot else item.reply.evidence
+                recorded_evidence = snapshot.evidence if snapshot and snapshot.evidence else item.reply.evidence
                 delegated_rag.extend(
                     replace(evidence, id=f"specialist:{item.step_id}:rag:{index}")
                     for index, evidence in enumerate(recorded_evidence, 1)
                     if evidence.source == SEARCH_RAG.name
                 )
-                if item.reply.reason != "tool_limit_reached":
-                    evidence_items = item.reply.evidence or recorded_evidence
-                    map_receipts = {
-                        evidence.content: evidence for evidence in evidence_items
-                        if evidence.kind == "tool" and evidence.source == "campus_street_view" and evidence.status == "success"
-                        and isinstance(receipt := structured_receipt(evidence.content), dict)
-                        and (receipt.get("status") == "walking_route" or isinstance(receipt.get("point"), dict))
-                    }
-                    references.extend(
-                        Evidence(f"specialist:{item.step_id}:tool:{index}", evidence.content, evidence.source,
-                                 expires_at=evidence.expires_at)
-                        for index, evidence in enumerate(map_receipts.values(), 1)
-                    )
+                endpoints = campus_walk_request(request.query, request.history) if len(result.results) == 1 else None
+                seen = set()
+                for index, evidence in enumerate(recorded_evidence, 1):
+                    if (evidence.kind != "tool" or evidence.source != CAMPUS_STREET_VIEW.name
+                            or evidence.status != "success" or evidence.content in seen):
+                        continue
+                    receipt = structured_receipt(evidence.content)
+                    if not isinstance(receipt, dict) or not (
+                        isinstance(receipt.get("requested"), dict) or receipt.get("status") == "walking_route"
+                        or isinstance(receipt.get("point"), dict) or receipt.get("candidates")
+                        or item.reply.reason == "tool_limit_reached"
+                    ):
+                        continue
+                    seen.add(evidence.content)
+                    references.append(Evidence(f"specialist:{item.step_id}:tool:{index}", evidence.content,
+                                               evidence.source, expires_at=evidence.expires_at))
+                    if endpoints and receipt.get("requested") == endpoints and (
+                        evidence.expires_at is None or evidence.expires_at > time()
+                    ):
+                        walk_fallback = walk_reply(receipt)
             elif item.agent_id == AgentId.INFORMATION_SEARCH:
                 snapshot = item.snapshot or item.reply.snapshot
                 evidence_items = item.reply.evidence or (snapshot.evidence if snapshot else ())
@@ -655,6 +738,8 @@ class CampusRunner:
             if snapshot:
                 artifacts.append({"kind": "snapshot", "payload": {"step_id": item.step_id, "snapshot": asdict(snapshot)}})
         route = asdict(result.plan)
+        if route["decision_source"] is None:
+            route.pop("decision_source")
         route.pop("campus_action")
         route.pop("support")
         route.pop("campus_threat")
@@ -677,7 +762,9 @@ class CampusRunner:
         change_unconfirmed = change_review and len(result.results) == 1 and (
             result.results[0].reply.rumor_verdict in {None, RumorVerdict.INSUFFICIENT_EVIDENCE}
         )
-        if general_reply is not None:
+        if walk_fallback and walk_fallback[1] != Status.COMPLETED.value:
+            content, status = walk_fallback
+        elif general_reply is not None:
             content, status = general_reply
             if CAMPUS_CONTEXT_REQUIRED in content:
                 content, status = await self._answer(request, (), status, artifacts, cluster)
@@ -690,7 +777,7 @@ class CampusRunner:
             content, status = await self._answer(
                 request, tuple(references), status, artifacts, cluster,
                 change_review=change_review, service_guide=result.plan.service_guide,
-                resolved_query=result.plan.resolved_query,
+                resolved_query=result.plan.resolved_query, walk_fallback=walk_fallback,
             )
         else:
             content = "\n\n".join(sections) or result.clarification or self._fallback(result)
@@ -767,7 +854,8 @@ class CampusRunner:
         artifacts = [{"kind": "route_plan", "payload": {
             "parts": [
                 {"query": redact_classroom_contact(part.query), "depends_on": part.depends_on,
-                 "status": outputs[index].result_status}
+                 "status": outputs[index].result_status,
+                 **({"decision_source": part.plan.decision_source} if part.plan.decision_source else {})}
                 for index, part in enumerate(parts, 1)
             ],
         }}]
@@ -808,7 +896,8 @@ class CampusRunner:
                 result.validate()
         return result
 
-    async def _run_timetable(self, context, cluster, query, *, step_id="campus-timetable"):
+    async def _run_timetable(self, context, cluster, query, *, step_id="campus-timetable", question=None,
+                             refine_on_miss=False, named_destination=None):
         agent = cluster.registry.get(AgentId.CAMPUS_SERVICES)
         activity = context.step_activity(step_id, agent.profile.id) if context.step_activity else nullcontext()
         receipt = None
@@ -830,7 +919,42 @@ class CampusRunner:
         step = {"step_id": step_id, "agent_id": agent.profile.id.value, "status": status.value,
                 "result": {"content": content, "tool": CAMPUS_TIMETABLE.name}}
         artifacts = ({"kind": "timetable", "payload": receipt},) if receipt is not None else ()
+        if receipt and receipt.get("verified") and query.walk_from is not None:
+            if named_destination:
+                rows = receipt["rows"]
+                if len(rows) != 1 or (rows[0].get("place_id") or campus_place_id(rows[0]["location"])) != campus_place_id(named_destination):
+                    return None  # The activity moved. Honor a question that named the building itself.
+            if refine_on_miss and not receipt["rows"]:
+                return None  # Let the main router resolve a paraphrased activity name using the conversation.
+            origin = grounded_origin(question or context.query, context.history, query.walk_from)
+            return await self._activity_directions(context, cluster, receipt, origin, step, artifacts)
         output = RunOutput(content, status.value, (step,), artifacts)
+        output.validate()
+        return output
+
+    async def _read_walk(self, context, cluster, endpoints, *, step_id, activity=None):
+        role = AgentId.CAMPUS_INTRODUCTION
+        progress = context.step_activity(step_id, role) if context.step_activity else nullcontext()
+        async with progress:
+            content, status, card = await campus_route_reply(cluster.registry.get(role), context.conversation_id,
+                                                             endpoints["start"], endpoints["destination"], activity=activity)
+        step = {"step_id": step_id, "agent_id": role.value, "status": status,
+                "result": {"content": content, "tool": CAMPUS_STREET_VIEW.name}}
+        return content, status, card, step
+
+    async def _activity_directions(self, context, cluster, table, origin, lookup, artifacts):
+        row, content, state = route_selection(table, origin)
+        steps = [lookup]
+        status = Status.NEEDS_INPUT.value
+        if row is not None:
+            endpoints = {"start": origin, "destination": row.get("place_id") or row["location"]}
+            content, status, card, step = await self._read_walk(context, cluster, endpoints,
+                                                                step_id=lookup["step_id"] + "-walk", activity=row)
+            steps.append(step)
+            if card:
+                state["stage"] = "done"
+                artifacts += ({"kind": "walking_route", "payload": card},)
+        output = RunOutput(content, status, tuple(steps), (*artifacts, {"kind": "activity_navigation", "payload": state}))
         output.validate()
         return output
 
@@ -1015,9 +1139,11 @@ class CampusRunner:
         return reply.content, Status.COMPLETED.value
 
     async def _answer(
-        self, request, references, status, artifacts, cluster=None, *, change_review=False, service_guide=None, resolved_query=None,
+        self, request, references, status, artifacts, cluster=None, *, change_review=False, service_guide=None,
+        resolved_query=None, walk_fallback=None,
     ):
         messages = [Message("system", MAIN_ANSWER_INSTRUCTIONS), Message("system", MAIN_AGENT_PERSONA), campus_clock_message()]
+        notice = next((n for item in references for n in _rumor_notices(item)), None) if change_review else None
         if change_review:
             messages.append(Message("system", CHANGE_REVIEW_INSTRUCTIONS))
         if service_guide is not None:
@@ -1029,7 +1155,7 @@ class CampusRunner:
                 "有时段表回执时，同时列出用户询问的日期和具体起止。代办提示由系统附在回复末尾。"
             )))
         elif (
-            self.campus_chat is not None and cluster is not None
+            walk_fallback is None and self.campus_chat is not None and cluster is not None
             and isinstance(cluster.router, LLMRouter) and cluster.router.capabilities
         ):
             agents = await cluster.router.capabilities(cluster.registry.profiles)
@@ -1049,11 +1175,19 @@ class CampusRunner:
         if resolved_query:
             messages.append(resolved_query_message(resolved_query))
         messages.append(Message("user", request.query))
+        answerer = self.answerer
+        if walk_fallback is not None:
+            answerer = copy(answerer)
+            answerer.allowed_tools = frozenset()
         try:
-            result = await self.answerer.run(messages, references=references)
+            result = await answerer.run(messages, references=references)
         except AgentError as exc:
             if snapshot := getattr(exc, "snapshot", None):
                 artifacts.append({"kind": "main_answer_snapshot", "payload": asdict(snapshot)})
+            if walk_fallback is not None:
+                return walk_fallback
+            if notice:
+                return _notice_reply(notice)
             if evidence_gap or change_review or isinstance(exc, (InvalidReviewError, VerificationFailed)):
                 topic = " ".join((resolved_query or request.query).split())
                 topic = topic[:160] + ("…" if len(topic) > 160 else "")
@@ -1063,6 +1197,9 @@ class CampusRunner:
             return ANSWER_UNAVAILABLE, Status.FAILED.value
         if result.snapshot is not None:
             artifacts.append({"kind": "main_answer_snapshot", "payload": asdict(result.snapshot)})
+        if walk_fallback is not None:
+            # The matched map receipt settles the original request even if the specialist's prose failed review.
+            return result.answer, walk_fallback[1]
         if status == Status.FAILED.value:
             status = Status.PARTIAL.value
         now = time()
@@ -1077,6 +1214,13 @@ class CampusRunner:
         ):
             status = Status.PARTIAL.value
         answer = result.answer
+        if notice:
+            if answer.strip().rstrip("。.!！") in GENERIC_EVIDENCE_ANSWERS:
+                return _notice_reply(notice)
+            if notice["url"] not in answer:
+                answer = answer.rstrip() + f'\n\n[相关官方说明 · {notice["published"]}](<{notice["url"]}>)'
+            if status == Status.INSUFFICIENT_EVIDENCE.value:
+                status = Status.PARTIAL.value
         if service_guide is not None:
             offer = ("需要的话，我可以帮你查日程，也可以根据你看到的页面带你操作。"
                      if service_guide.id == "campus-schedule-guide" else "需要的话，我也可以在这里帮你办理。")

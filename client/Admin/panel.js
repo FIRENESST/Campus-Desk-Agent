@@ -4,7 +4,8 @@ const panel = byId('panel');
 const sectionPicker = byId('section-picker');
 const adminContent = byId('admin-content');
 const wereadDialog = byId('weread-login');
-const weread = { timer: null, sequence: 0, starting: false, notified: false, session: 'checking', limit: null, encoded: '', image: '' };
+const weread = { timer: null, sequence: 0, starting: false, notified: false, preparingSince: null,
+  session: 'checking', limit: null, encoded: '', image: '' };
 const rumorCollection = { timer: null, request: null, statuses: null };
 const rumorSources = [
   ['campus_wall', '校园墙', '请在微信打开「云上校友圈」，在原采集器重新授权，再更新服务端的采集配置。'],
@@ -19,6 +20,15 @@ const wereadSessionLabels = {
   online: '已登录', needs_login: '待扫码', checking: '检测中', unknown: '待核验', unavailable: '暂不可用',
 };
 const wereadActivePhases = new Set(['waiting_scan', 'scanned']);
+const wereadFailures = {
+  browser_unavailable: '校园日报的扫码浏览器启动失败，请重试。',
+  page_unavailable: '校园日报暂时连不上微信读书登录页，请稍后重试。',
+  login_unavailable: '微信读书登录窗口未能打开，请重新获取二维码。',
+  rate_limited: '微信读书提示请求频繁，请稍后再试。',
+  qr_timeout: '等待微信读书返回二维码超时，请重新获取。',
+  qr_expired: '二维码已过期，请重新获取。',
+  verification_failed: '扫码后未能核验微信读书登录状态，请重试。',
+};
 const limitReasons = {
   http_429: '平台返回 HTTP 429', weread_2041: '微信读书返回频率限制码 -2041',
   upstream_limit: '采集器收到平台限流信号', frequency_hint: '平台提示请求频繁',
@@ -248,6 +258,7 @@ function setSession(session, message = '') {
   clearTimeout(weread.timer);
   ++weread.sequence;
   weread.starting = weread.notified = false;
+  weread.preparingSince = null;
   setWeReadSession('checking');
   weread.limit = null;
   if (wereadDialog.open) wereadDialog.close();
@@ -300,7 +311,7 @@ function uploadJson(url, method, headers, body, onProgress) {
   });
 }
 
-async function api(path, { method = 'GET', data, photo = false, onUpload, background = false } = {}) {
+async function api(path, { method = 'GET', data, photo = false, onUpload, background = false, signal } = {}) {
   const session = state.session;
   const headers = { Accept: photo ? 'image/jpeg' : 'application/json' };
   if (session?.csrf) headers['X-Campus-Admin-CSRF'] = session.csrf;
@@ -308,9 +319,10 @@ async function api(path, { method = 'GET', data, photo = false, onUpload, backgr
   const url = '/admin/api' + path;
   const payload = data === undefined ? undefined : JSON.stringify(data);
   const response = onUpload ? await uploadJson(url, method, headers, payload, onUpload)
-    : await fetch(url, { method, headers, credentials: 'same-origin', cache: 'no-store', body: payload });
+    : await fetch(url, { method, headers, credentials: 'same-origin', cache: 'no-store', body: payload, signal });
   const body = photo && response.ok ? await response.blob()
     : response.status === 204 ? {} : await response.json().catch(() => ({}));
+  signal?.throwIfAborted();
   if (!response.ok) {
     const message = body.error?.message || '服务暂不可用，请稍后重试。';
     if (session && state.session === session &&
@@ -397,7 +409,7 @@ function showWeReadLimit(limit) {
   if (line.textContent !== text) line.textContent = text;
 }
 
-function showWeReadStatus({ session, phase, rate_limit: limit, collection_interval_seconds: interval,
+function showWeReadStatus({ session, phase, reason, rate_limit: limit, collection_interval_seconds: interval,
   collection_accounts_per_round: count, collection_request_gap_seconds: gap, qr_png_base64: qr = '' }) {
   const cadence = byId('wechat-collection-interval');
   if (cadence) {
@@ -416,14 +428,21 @@ function showWeReadStatus({ session, phase, rate_limit: limit, collection_interv
   }
   if (!wereadDialog.open) return;
   if (session === 'needs_login') weread.notified = true;
+  const preparing = phase === 'waiting_scan' && !qr;
+  if (preparing) weread.preparingSince ??= Date.now();
+  else weread.preparingSince = null;
+  const slow = preparing && Date.now() - weread.preparingSince >= 35_000;
   const text = {
-    waiting_scan: qr ? '用微信扫描二维码，并在手机上确认登录。' : '正在准备二维码…',
+    waiting_scan: qr ? '用微信扫描二维码，并在手机上确认登录。'
+      : slow ? '微信读书尚未返回二维码。你可以重试。' : '正在向微信读书获取二维码…',
     scanned: '已扫码，请在手机上确认登录。',
     success: session === 'checking' ? '扫码已完成，正在核验登录状态…' : wereadLabels[session],
-    failed: '上次扫码已超时或失败，可以重新生成二维码。',
+    failed: wereadFailures[reason] || '上次扫码已超时或失败，可以重新获取二维码。',
   }[phase] || wereadLabels[session];
-  notice(byId('weread-feedback'), text, phase === 'failed');
-  byId('weread-start').hidden = wereadActivePhases.has(phase);
+  notice(byId('weread-feedback'), text, phase === 'failed' || slow);
+  const start = byId('weread-start');
+  start.textContent = phase === 'failed' || slow ? '重新获取二维码' : '生成二维码';
+  start.hidden = wereadActivePhases.has(phase) && !slow;
   setWeReadImage(phase === 'waiting_scan' ? qr : '');
 }
 
@@ -434,15 +453,19 @@ async function refreshWeRead(start = false) {
   let delay = wereadDialog.open ? 2500 : 60_000;
   if (start) {
     weread.starting = true;
+    weread.preparingSince = Date.now();
     byId('weread-start').disabled = true;
     notice(byId('weread-feedback'), '正在准备二维码…');
   }
   try {
-    const path = '/digest/weread' + (wereadDialog.open ? '/login' : '');
-    const status = await api(path, { method: start ? 'POST' : 'GET', background: !start });
+    const scanning = wereadDialog.open;
+    const path = '/digest/weread' + (scanning ? '/login' : '');
+    const status = await api(path, { method: start ? 'POST' : 'GET', background: !start,
+      signal: AbortSignal.timeout(start ? 18_000 : 12_000) });
     if (sequence !== weread.sequence) return;
     showWeReadStatus(status);
-    if (status.session === 'checking' || (wereadDialog.open && wereadActivePhases.has(status.phase)) ||
+    if (!scanning && wereadDialog.open && wereadActivePhases.has(status.phase)) delay = 0;
+    else if (status.session === 'checking' || (wereadDialog.open && wereadActivePhases.has(status.phase)) ||
         (status.session === 'needs_login' && !weread.notified)) delay = 2500;
     else delay = 60_000;
   } catch (error) {
@@ -451,10 +474,12 @@ async function refreshWeRead(start = false) {
       setWeReadSession('unavailable');
       showWeReadLimit(null);
     }
-    notice(byId('weread-feedback'), error.message, true);
+    const timeout = error.name === 'TimeoutError' || error.name === 'AbortError';
+    notice(byId('weread-feedback'), timeout ? '读取二维码状态超时，可以重试。' : error.message, true);
+    byId('weread-start').textContent = '重试';
     byId('weread-start').hidden = false;
     setWeReadImage('');
-    delay = 60_000;
+    delay = wereadDialog.open ? 5000 : 60_000;
   } finally {
     if (sequence === weread.sequence) {
       weread.starting = false;
@@ -803,14 +828,14 @@ function activityLocalTime(value) {
   return Number.isFinite(ms) ? new Date(ms + 8 * 3_600_000).toISOString().slice(0, 16) : '';
 }
 
-function editCampusActivity(row) {
+function editCampusActivity(row, places) {
   const id = row?.id || 'campus-' + Array.from(crypto.getRandomValues(new Uint8Array(16)),
     byte => byte.toString(16).padStart(2, '0')).join('');
   const enrolled = row ? row.capacity - row.remaining : 0;
   edit(row ? '编辑校园活动' : '新增校园活动', [
     ['name', '活动名称', row?.name, { max: 100 }],
     ['description', '活动简介', row?.description, { multiline: true, max: 1000 }],
-    ['location', '地点', row?.location, { max: 120 }],
+    ['location', '校园地点', row?.location ?? '', places.length ? { options: [['', '选择活动地点'], ...places.map(p => [p.name, p.name])] } : { max: 100 }],
     ['starts_at', '开始时间（北京时间）', activityLocalTime(row?.starts_at), { type: 'datetime-local' }],
     ['ends_at', '结束时间（北京时间）', activityLocalTime(row?.ends_at), { type: 'datetime-local' }],
     ['capacity', enrolled ? `总名额（已有 ${enrolled} 人报名）` : '总名额', row?.capacity ?? 30,
@@ -826,18 +851,19 @@ function editCampusActivity(row) {
 }
 
 async function campusActivities(target) {
-  const list = card('活动列表', button('新增活动', () => editCampusActivity(), 'primary'));
-  target.append(list);
   let page = await api(activityAdminPath + '?offset=' + state.activityOffset);
   if (!page.items.length && state.activityOffset > 0 && target.isConnected) {
     state.activityOffset = 0;
     page = await api(activityAdminPath + '?offset=0');
   }
+  const places = page.places || [];
+  const list = card('活动列表', button('新增活动', () => editCampusActivity(null, places), 'primary'));
+  target.append(list);
   list.append(table([['name', '活动名称'], [row => row.club_name || '校园活动', '主办方'],
     [row => activityLocalTime(row.starts_at).replace('T', ' '), '开始时间'],
     [row => activityLocalTime(row.ends_at).replace('T', ' ') || '待补全', '结束时间'], ['location', '地点'],
     [row => `${row.capacity - row.remaining} / ${row.capacity}`, '已报名 / 名额']], page.items, row => [
-    button('编辑', () => editCampusActivity(row)),
+    button('编辑', () => editCampusActivity(row, places)),
     button('删除', confirmed(`确定删除「${row.name}」？已报名用户的这项安排也会从日程移除。`,
       () => api(activityAdminPath + '/' + encodeURIComponent(row.id), {
         method: 'PATCH', data: { action: 'delete', version: row.version },
@@ -1663,6 +1689,7 @@ byId('weread-status').addEventListener('click', () => openWeReadDialog());
 byId('weread-start').addEventListener('click', () => void refreshWeRead(true));
 wereadDialog.addEventListener('close', () => {
   if (wereadDialog.open) return;
+  weread.preparingSince = null;
   setWeReadImage('');
   if (state.session && !weread.starting) void refreshWeRead();
 });

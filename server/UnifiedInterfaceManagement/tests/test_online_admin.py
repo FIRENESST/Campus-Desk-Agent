@@ -150,6 +150,12 @@ class OnlineAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["rate_limit"], signal)
             self.digest_status = {"rate_limit": {**signal, "operation": "unknown"}}
             self.assertNotIn("rate_limit", (await self.client.get(path, headers=csrf)).json())
+            self.digest_status = {"phase": "failed", "reason": "qr_timeout"}
+            self.assertEqual((await self.client.get(path + "/login", headers=csrf)).json(),
+                             {"session": "needs_login", "phase": "failed", "reason": "qr_timeout"})
+            self.assertNotIn("reason", (await self.client.get(path, headers=csrf)).json())
+            self.digest_status["reason"] = "private upstream error"
+            self.assertNotIn("reason", (await self.client.get(path + "/login", headers=csrf)).json())
         events = [event for event in self.store.audit() if event["target"].startswith(path)]
         self.assertEqual([(event["action"], event["outcome"]) for event in events], [("POST", "accepted")])
 

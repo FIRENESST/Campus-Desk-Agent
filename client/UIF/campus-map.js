@@ -202,7 +202,7 @@ function mapLegend(element) {
   return legend;
 }
 
-export function renderCampusMap({ base, survey, photoPlaces, photoError, request, signal }, element) {
+function campusLayers(base) {
   if (base.type !== 'FeatureCollection' || !Array.isArray(base.features)) {
     throw new Error('校园底图数据无法读取。');
   }
@@ -210,13 +210,7 @@ export function renderCampusMap({ base, survey, photoPlaces, photoError, request
   const ring = boundary?.geometry?.coordinates?.[0]?.filter(coordinate);
   if (!ring?.length) throw new Error('校园底图缺少校区范围。');
   const { project, unproject } = projector(ring);
-  const map = svg('svg', { class: 'campus-map', viewBox: `0 0 ${width} ${height}`, tabindex: '0',
-    role: 'region', 'aria-label': '校园底图，拖动或用方向键移动，滚轮、双指或加减键缩放' });
   const groups = new Map(layers.map(layer => [layer, svg('g', { class: `map-${layer}` })]));
-  const pins = svg('g');
-  const routeLine = svg('path', { class: 'map-planned-route', 'aria-hidden': 'true' });
-  map.append(...groups.values(), routeLine, pins);
-
   const points = new Map();
   for (const { geometry, properties } of base.features) {
     const layer = groups.get(properties?.kind);
@@ -231,6 +225,86 @@ export function renderCampusMap({ base, survey, photoPlaces, photoError, request
       points.set(properties.name, { name: properties.name, coordinates: coords });
     }
   }
+  return { project, unproject, ring, groups, points, campusId: base.metadata?.campus_id };
+}
+
+let chatMapBase;
+function chatMapLayers() {
+  chatMapBase ??= fetch('/campus-map.geojson').then(response => {
+    if (!response.ok) throw new Error('校园底图暂时无法读取');
+    return response.json();
+  }).then(campusLayers).catch(error => { chatMapBase = undefined; throw error; });
+  return chatMapBase;
+}
+
+export function activityRouteCard(route, open, remember) {
+  const path = route?.path;
+  if (typeof route?.campus_id !== 'string' || !route.campus_id || !Array.isArray(path) || !path.length || path.length > 4096 ||
+      !path.every(coordinate) || !Number.isFinite(route.distance_m)) return null;
+  const card = document.createElement('details');
+  card.className = 'activity-route-card';
+  card.open = open;
+  card.addEventListener('toggle', () => { if (card.isConnected) remember(card.open); });
+  const summary = document.createElement('summary');
+  summary.textContent = route.activity ? `${route.activity} · 步行路线` : '校园步行路线';
+  const distance = document.createElement('span');
+  distance.textContent = route.distance_m ? `约 ${route.distance_m} 米` : '已在目的地';
+  summary.append(distance);
+  const map = svg('svg', { role: 'img', 'aria-label': `步行路线，从${route.start}到${route.destination}，上方为北` });
+  const legend = document.createElement('div');
+  legend.className = 'activity-route-legend';
+  for (const [label, name] of [['起', route.start], ['终', route.destination]]) {
+    const item = document.createElement('span');
+    const mark = document.createElement('b');
+    mark.textContent = label;
+    item.append(mark, document.createTextNode(name));
+    legend.append(item);
+  }
+  const credit = document.createElement('a');
+  credit.href = 'https://www.openstreetmap.org/copyright';
+  credit.target = '_blank';
+  credit.rel = 'noopener noreferrer';
+  credit.textContent = '© OpenStreetMap';
+  const figure = document.createElement('div');
+  figure.className = 'activity-route-figure';
+  const north = document.createElement('span');
+  north.textContent = '↑ 北';
+  figure.append(map, north, credit);
+  card.append(summary, legend, figure);
+
+  function draw(project, background = []) {
+    const points = path.map(project);
+    const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+    const left = Math.min(...xs), top = Math.min(...ys), right = Math.max(...xs), bottom = Math.max(...ys);
+    const w = Math.max(55, (right - left) * 1.25, (bottom - top) * 2.55);
+    map.setAttribute('viewBox', `${(left + right - w) / 2} ${(top + bottom - w / 2) / 2} ${w} ${w / 2}`);
+    map.replaceChildren(...background);
+    if (points.length > 1) map.append(svg('path', { d: trace(path, project), class: 'map-planned-route' }));
+    const ends = points.length === 1 ? [['终', points[0]]] : [['起', points[0]], ['终', points.at(-1)]];
+    for (const [label, [x, y]] of ends) {
+      const marker = svg('g', { transform: `translate(${x} ${y}) scale(${w / 400})`, class: label === '起' ? 'route-start' : 'route-end' });
+      const text = svg('text', { y: 3.8, 'text-anchor': 'middle' });
+      text.textContent = label;
+      marker.append(svg('circle', { r: 9 }), text);
+      map.append(marker);
+    }
+  }
+  const [lon, lat] = path[0];
+  draw(projector([...path, [lon - .0003, lat - .0003], [lon + .0003, lat + .0003]]).project);
+  void chatMapLayers().then(({ project, groups, campusId }) => {
+    if (campusId !== route.campus_id) { credit.remove(); return; }
+    if (card.isConnected) draw(project, Array.from(groups.values(), layer => layer.cloneNode(true)));
+  }).catch(() => { credit.remove(); });
+  return card;
+}
+
+export function renderCampusMap({ base, survey, photoPlaces, photoError, request, signal }, element) {
+  const { project, unproject, ring, groups, points } = campusLayers(base);
+  const map = svg('svg', { class: 'campus-map', viewBox: `0 0 ${width} ${height}`, tabindex: '0',
+    role: 'region', 'aria-label': '校园底图，拖动或用方向键移动，滚轮、双指或加减键缩放' });
+  const pins = svg('g');
+  const routeLine = svg('path', { class: 'map-planned-route', 'aria-hidden': 'true' });
+  map.append(...groups.values(), routeLine, pins);
 
   if (survey?.campus_id === base.metadata?.campus_id && Array.isArray(survey.points)) {
     for (const point of survey.points) {
@@ -463,7 +537,7 @@ export function renderCampusMap({ base, survey, photoPlaces, photoError, request
   const information = element('aside', 'map-information');
   information.setAttribute('aria-label', '地图点位与地点照片');
   information.append(label, details, feedback, gallery.section);
-  if (survey?.walking_places?.length > 1) {
+  if (survey?.campus_id === base.metadata?.campus_id && survey?.walking_places?.length > 1) {
     information.prepend(walkingRouteForm(survey.walking_places, request, signal, element, points => {
       routePath = points;
       routeLine.setAttribute('d', trace(points, project));

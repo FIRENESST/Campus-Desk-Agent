@@ -27,3 +27,24 @@ class WeReadAdminTests(unittest.TestCase):
             scan["state"] = "scanned"
             self.assertEqual(admin.start(), {**common, "phase": "scanned"})
             start_login.assert_called_once_with("campus")
+
+    def test_preparation_and_scan_expire_separately_and_allow_a_new_attempt(self):
+        elapsed = "2000-01-01T00:00:00+00:00"
+        encoded = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+        scan = {"state": "waiting_scan", "expires_at": elapsed}
+        def start_new(_):
+            scan.clear()
+            scan.update(state="waiting_scan", qr_png_base64=encoded)
+        start = Mock(side_effect=start_new)
+        admin = WeReadAdmin(lambda: [], None, None, lambda: scan, start)
+
+        for image, reason in (("", "qr_timeout"), (encoded, "qr_expired")):
+            with self.subTest(reason=reason):
+                scan["qr_png_base64"] = image
+                result = admin.status(include_qr=True)
+                self.assertEqual((result["phase"], result["reason"]), ("failed", reason))
+                self.assertNotIn("qr_png_base64", result)
+                self.assertNotIn("reason", admin.status())
+        self.assertEqual(admin.start()["qr_png_base64"], encoded)
+        self.assertEqual(admin.start()["qr_png_base64"], encoded)
+        start.assert_called_once_with("")

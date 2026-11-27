@@ -1,3 +1,4 @@
+import './activity-map-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
@@ -5,12 +6,42 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createStore } from '../src/store.js';
+import { activityPlaces, migrateActivityPlaces } from '../src/activity-places.js';
 
 const fixtures = [
   { id: 'zine', name: '独立刊物夜', startsAt: '2026-11-13T19:30', endsAt: '2026-11-13T21:00', capacity: 1 },
   { id: 'film', name: '旧城胶片漫步', startsAt: '2026-11-14T14:00', endsAt: '2026-11-14T16:30', capacity: 2 },
 ];
 const fixtureClock = { now: () => Date.parse('2026-11-01T00:00:00+08:00') };
+
+test('活动地点迁移覆盖当前和历史报名，重复运行保持结果一致', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'club-places-'));
+  const database = join(directory, 'club.sqlite3');
+  const options = { database, ...fixtureClock };
+  const fixtures = [{ id: 'fixture-editing', name: '测试剪辑交流', location: 'xinzhi', description: '测试活动',
+    startsAt: '2026-11-26T09:20:00+08:00', endsAt: '2026-11-26T10:45:00+08:00', capacity: 2 }];
+  let store = createStore(fixtures, options);
+  const venues = new Map(activityPlaces.map(({ id, name }) => [id, name]));
+  assert.ok(store.listActivities().every(item => venues.get(item.placeId) === item.location));
+  const original = store.registerActivity({ activityId: 'fixture-editing', participantName: 'member' });
+  store.close();
+  const db = new DatabaseSync(database);
+  db.prepare("UPDATE activities SET location='实验楼 C305' WHERE id='fixture-editing'").run();
+  db.prepare('INSERT INTO completed_activities VALUES (?,?)').run('old', JSON.stringify({
+    id: 'old', name: '算法实训', location: '48教301', description: '自定义简介', points: 3,
+  }));
+  migrateActivityPlaces(db);
+  const historical = JSON.parse(db.prepare("SELECT details FROM completed_activities WHERE id='old'").get().details);
+  assert.deepEqual([historical.location, historical.place_id, historical.points], ['教学楼', 'boxue', 3]);
+  const writes = db.prepare('SELECT total_changes() AS n').get().n;
+  migrateActivityPlaces(db);
+  assert.equal(db.prepare('SELECT total_changes() AS n').get().n, writes);
+  db.close();
+  store = createStore(fixtures, options);
+  t.after(() => { store.close(); unlinkSync(database); rmdirSync(directory); });
+  assert.equal(store.registrationsFor(['member'])[0].id, original.id);
+  assert.equal(store.listActivities().find(a => a.id === 'fixture-editing').placeId, 'xinzhi');
+});
 
 test('北京时间到达结束边界才清理，报名历史私有且重启不恢复过期活动', t => {
   const directory = mkdtempSync(join(tmpdir(), 'club-expiry-'));

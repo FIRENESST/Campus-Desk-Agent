@@ -111,7 +111,8 @@ class AgentCore:
         except TimeoutError as exc:
             raise AgentTimeoutError(f"{operation}超时") from exc
 
-    async def run(self, messages: list[Message], *, final_draft_instruction: str | None = None) -> list[Message]:
+    async def run(self, messages: list[Message], *, final_draft_instruction: str | None = None,
+                  initial_tool_call: ToolCall | None = None) -> list[Message]:
         history = list(messages)
         available_tools = await self._with_timeout(
             self.tools.list_tools(),
@@ -123,11 +124,14 @@ class AgentCore:
         for round_index in range(self.max_tool_rounds + 1):
             if final_draft_instruction and available_tools and round_index == self.max_tool_rounds:
                 break
-            assistant_message = await self._with_timeout(
-                self.llm.complete(history, available_tools),
-                self.llm_timeout,
-                "LLM 请求",
-            )
+            if round_index == 0 and initial_tool_call is not None:
+                assistant_message = Message("assistant", tool_calls=[initial_tool_call])
+            else:
+                assistant_message = await self._with_timeout(
+                    self.llm.complete(history, available_tools),
+                    self.llm_timeout,
+                    "LLM 请求",
+                )
             if not assistant_message.tool_calls:
                 return [*history, assistant_message]
 

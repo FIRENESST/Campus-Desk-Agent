@@ -81,4 +81,6 @@ async def connect_llm_server(
             "extra_body": {"thinking": {"type": "disabled"}},
             "max_tokens": 8192,
         } if config.deepseek_json else None
-        yield OpenAICompatibleLLMClient(client, model="", json_completion_options=json_options)
+        tool_history_options = {"extra_body": {"thinking": {"type": "disabled"}}} if config.deepseek_json else None
+        yield OpenAICompatibleLLMClient(client, model="", json_completion_options=json_options,
+                                        tool_history_options=tool_history_options)

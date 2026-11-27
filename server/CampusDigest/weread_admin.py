@@ -12,8 +12,19 @@ from .weread_limits import COLLECTION_CADENCE, WEREAD_MAINTENANCE_SECONDS
 
 SHELF = "https://weread.qq.com/web/shelf/sync?userVid=&synckey=0"
 SCAN_PHASES = {"idle", "waiting_scan", "scanned", "success", "failed"}
+SCAN_FAILURES = {"browser_unavailable", "page_unavailable", "login_unavailable", "rate_limited",
+                 "qr_timeout", "qr_expired", "verification_failed"}
 SESSION_STATES = {"checking", "online", "needs_login", "unknown"}
 MAX_QR_BASE64 = 128 * 1024
+
+
+def valid_qr_png(encoded):
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= MAX_QR_BASE64:
+        return False
+    try:
+        return base64.b64decode(encoded, validate=True).startswith(b"\x89PNG\r\n\x1a\n")
+    except ValueError:
+        return False
 
 
 class WeReadAdmin:
@@ -74,9 +85,11 @@ class WeReadAdmin:
     def status(self, *, include_qr=False):
         scan = self.login_status()
         phase = scan.get("state")
+        reason = scan.get("reason")
         if phase in {"waiting_scan", "scanned"} and scan.get("expires_at"):
             try:
                 if datetime.fromisoformat(scan["expires_at"]).timestamp() <= datetime.now().timestamp():
+                    reason = "qr_expired" if phase == "scanned" or scan.get("qr_png_base64") else "qr_timeout"
                     phase = "failed"
             except (TypeError, ValueError):
                 pass
@@ -84,15 +97,10 @@ class WeReadAdmin:
                 **COLLECTION_CADENCE}
         if self.limits is not None:
             data["rate_limit"] = self.limits.status()
-        if include_qr and phase == "waiting_scan":
-            encoded = scan.get("qr_png_base64")
-            if isinstance(encoded, str) and 0 < len(encoded) <= MAX_QR_BASE64:
-                try:
-                    raw = base64.b64decode(encoded, validate=True)
-                except ValueError:
-                    raw = b""
-                if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-                    data["qr_png_base64"] = encoded
+        if include_qr and phase == "failed" and isinstance(reason, str) and reason in SCAN_FAILURES:
+            data["reason"] = reason
+        if include_qr and phase == "waiting_scan" and valid_qr_png(scan.get("qr_png_base64")):
+            data["qr_png_base64"] = scan["qr_png_base64"]
         return data
 
     def start(self):
