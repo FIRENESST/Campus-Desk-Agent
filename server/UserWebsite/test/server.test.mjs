@@ -141,11 +141,27 @@ test('serves the Android installer and an HTTPS download QR without a website se
   assert.equal((await request(APK_PATH)).status, 503);
 });
 
-test('retains the static avatar fallback with no bundled private media', async t => {
+test('serves the bundled Live2D model and the static avatar fallback', async t => {
   const { request, requests } = await fixture(t, () => assert.fail('assets should not contact upstream'));
   assert.equal((await request('/campus.svg')).status, 200);
   assert.equal((await request('/campus-avatar.js')).status, 200);
-  assert.equal((await request('/live2d/model/seethrough_output_1.model3.json')).status, 404);
+
+  const modelPath = '/live2d/model/';
+  const manifest = await request(modelPath + 'seethrough_output_1.model3.json');
+  assert.equal(manifest.status, 200);
+  assert.match(manifest.headers.get('content-type'), /^application\/json/);
+  const { FileReferences: files } = await manifest.json();
+  const references = [
+    files.Moc, files.Physics, files.DisplayInfo, ...files.Textures,
+    ...files.Expressions.map(item => item.File),
+    ...Object.values(files.Motions).flat().map(item => item.File),
+  ];
+  for (const file of references) {
+    const response = await request(modelPath + file);
+    assert.equal(response.status, 200, file);
+    assert.ok((await response.arrayBuffer()).byteLength > 0, file);
+  }
+  assert.equal((await request(modelPath + 'seethrough_output_v2.model3.json')).status, 404);
   assert.deepEqual(requests, []);
 });
 

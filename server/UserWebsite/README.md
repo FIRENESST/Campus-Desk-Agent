@@ -149,3 +149,9 @@ node --test
 ```
 
 测试使用随机本地端口，覆盖用户代理边界、刷新轮换并发、校园认证回调和校务接口的登录校验。
+
+## Live2D 运行库
+
+网站从 `client/UIF/live2d/model/` 读取已提交的 `seethrough_output_1` 模型。部署时将
+pixi.min.js、unsafe-eval.min.js、live2dcubismcore.min.js 和 cubism4.min.js
+放入 `client/UIF/live2d/vendor/`，即可由网站同源加载。缺少运行库时，页面使用静态角色图。

@@ -68,7 +68,7 @@ py -3.14 -B -m MainProcessManager run
 
 - 数据放在仓库外或被忽略的 `local-data/`，用环境变量指定路径；地图格式见 [CampusNavigation](DataBase/CampusNavigation/README.md)。
 - 本机配置使用 `.env`、`.env.cloud`，复用模板时只替换自己的值。主管理器首次运行会在本机状态目录创建数据库，教师凭据、CAS、日报和模拟服务也会各自创建自己的空存储。
-- 头像可使用静态标识；Live2D 运行素材、模型、场景媒体和安装包由部署者自行提供。公开接口仍保留可选资源路径。
+- 仓库提供传传当前使用的 [Live2D 模型](client/UIF/live2d/model/seethrough_output_1.model3.json)，包括贴图、动作和表情。在浏览器中渲染时，部署者需把 PixiJS 和 Cubism 运行库放入 [网站说明](server/UserWebsite/README.md#live2d-运行库) 指定的目录。场景媒体和安装包由部署者提供。
 
 ## 验证
 
